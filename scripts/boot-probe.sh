@@ -222,10 +222,19 @@ live_crew "use-tool load_testing $BASE/health" "$TOOLED"
 grep -q '"effect":"none","success":false' "$WORK/body" || fail "a crew with no target pointed a tool: $(head -c 600 "$WORK/body")"
 echo "  ok: a crew with no target points a tool at nothing"
 
+# One of agnostic's own (0.4.6, ADR 0041): a ledger name, its tool, and what it computed on the task.
+LIVE_TOOLS=',"tools":["RiskScoringTool"]'
+live_crew "use-tool risk_scoring none" "$TOOLED"
+grep -q '"tool":"risk_scoring"' "$WORK/body" || fail "no call to risk_scoring: $(head -c 400 "$WORK/body")"
+grep -q '"effect":"committed","success":true' "$WORK/body" || fail "risk_scoring did not run: $(head -c 600 "$WORK/body")"
+grep -q '"score":0.725' "$WORK/body" || fail "risk_scoring's answer is not on the task: $(head -c 800 "$WORK/body")"
+echo "  ok: a model called one of agnostic's own tools, and its answer is on the task"
+LIVE_TOOLS=',"tools":["LoadTestingTool"]'
+
 expect 400 "a tool with nothing behind it" -X POST -H 'Content-Type: application/json' \
-  -d '{"name":"m","agents":[{"key":"a","role":"r","goal":"g","tools":["RiskScoringTool"]}],"tasks":[{"description":"d"}]}' \
+  -d '{"name":"m","agents":[{"key":"a","role":"r","goal":"g","tools":["VisualRegressionTool"]}],"tasks":[{"description":"d"}]}' \
   "$BASE/api/v1/crews"
-grep -q "tool 'RiskScoringTool' has nothing behind it" "$WORK/body" || fail "the refusal does not name it: $(head -c 300 "$WORK/body")"
+grep -q "tool 'VisualRegressionTool' has nothing behind it" "$WORK/body" || fail "the refusal does not name it: $(head -c 300 "$WORK/body")"
 expect 200 "the trail" "$BASE/api/v1/audit/entries"
 grep -q '"tool.call"' "$WORK/body" || fail "a tool call is not on the trail: $(head -c 300 "$WORK/body")"
 grep -q '"tool.result"' "$WORK/body" || fail "a tool result is not on the trail: $(head -c 300 "$WORK/body")"
@@ -508,7 +517,7 @@ grep -q '"target":{"url":"https://sut.example/app"}' "$WORK/body" || fail "the o
 grep -q '"output_valid"' "$WORK/body" && fail "a placeholder answer was judged: no model gave it"
 echo "  ok: the outcome says what it ran against, and judges no placeholder"
 expect 200 "the tools" -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/tools"
-grep -q '"unresolved":36' "$WORK/body" || fail "the gate's number is not on the wire"
+grep -q '"unresolved":28' "$WORK/body" || fail "the gate's number is not on the wire"
 grep -q '"crews_call_tools":true' "$WORK/body" || fail "the tools route does not say a crew calls them"
 
 # 0.4.1: the host's own accelerators, whatever they are here. Bytes a JSON string may not hold raw are

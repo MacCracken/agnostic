@@ -85,7 +85,7 @@ var AGNOSTIC_RF_CELERY_TASK = str_from(
 var AGNOSTIC_RF_TOOL_INSTANCES = str_from(
   "'tool_instances' has no wire form; name tools by string in 'tools'");
 var AGNOSTIC_RF_PERSONALITY = str_from(
-  "'personality' is unsupported: the engine does not model it");
+  "'personality' is unsupported: agnostic does not forward one to the engine yet");
 var AGNOSTIC_RF_HARDWARE = str_from(
   "'hardware' is unsupported: describe placement with gpu_required and gpu_memory_min_mb");
 var AGNOSTIC_RF_AGENT_KEY = str_from(
@@ -105,6 +105,7 @@ var AGNOSTIC_JK_GPU_PREF    = str_from("gpu_preferred");
 var AGNOSTIC_JK_GPU_MEM     = str_from("gpu_memory_min_mb");
 var AGNOSTIC_JK_FOCUS       = str_from("focus");
 var AGNOSTIC_JK_DELEGATION  = str_from("allow_delegation");
+var AGNOSTIC_JK_RISK        = str_from("risk");
 var AGNOSTIC_JK_UNFORWARDED = str_from("unforwarded");
 
 # Whether `key` is a legal agent key: `[a-z0-9][a-z0-9-]*`, at most 100 bytes.

@@ -2,7 +2,12 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-11-08, at **0.4.5** — a crew's agents call tools. **agnosai 2.3.7 and kavach 3.14.9.** agnostic's
+> Last refreshed: 2026-12-21, at **0.4.6** — **cyrius 6.7.24 and agnosai 2.8.7**, and M6's first batch: eight tools that
+> compute from what a call gives them, so 10 of the ledger's 38 resolve
+> ([ADR 0041](../adr/0041-a-qa-tool-computes-from-what-it-is-given.md)). A task's `risk: high` is kept and not forwarded,
+> the engine runs at most `AGNOSTIC_MAX_CONCURRENT_CREWS` crews at once, and the Crews view shows a task's tool calls.
+> Version, Toolchain, Dependencies, Source, M6, Tests, Preset library and Next were refreshed then.
+> Before that, 2026-11-08, at **0.4.5** — a crew's agents call tools. **agnosai 2.3.7 and kavach 3.14.9.** agnostic's
 > registry is the orchestrator's, a call is held to its task's target and written to the audit trail before it runs, and a
 > task's result says what its tools did. A preset names only what can run
 > ([ADR 0040](../adr/0040-a-crews-agents-call-what-resolves.md)). Version, Dependencies, Source, the route table, Tests,
@@ -129,22 +134,21 @@
 
 ## Version
 
-**0.4.5** — see `CHANGELOG.md`. **1.0.0** is the target cut, not 2.x. The Cyrius
+**0.4.6** — see `CHANGELOG.md`. **1.0.0** is the target cut, not 2.x. The Cyrius
 line is the first SemVer line — the Python line was CalVer (`2026.3.18`).
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.18` (`cyrius.cyml [package].cyrius`), since 0.2.1. Every stdlib file in
-  `lib/` (113) is byte-identical to `git show 6.7.18:lib/<mod>` in the cyrius repo, and
-  `~/.cyrius/versions/6.7.18/SOURCE_COMMIT` matches the tag (`a1cf8c0`). Each dep dist in `lib/` is
-  byte-identical to `dist/` at its tag, and the 6.7.18 release tarball's stdlib matches `lib/`. A
-  sibling-free replica with an empty dep cache reproduced `lib/`, the lock and both binaries byte for
-  byte, and CI's gates passed there. What moved at each earlier release is in `CHANGELOG.md`.
+- **Cyrius pin**: `6.7.24` (`cyrius.cyml [package].cyrius`), since 0.4.6; 6.7.18 from 0.2.1 to 0.4.5. `lib sync --full`
+  copies 124 stdlib files, and `cyrius deps --locked` answers that `lib/` and `cyrius.lock` are exactly what the tags
+  resolve. What moved at each release is in `CHANGELOG.md`.
 
-✅ **No `[deps.patra]` or `[deps.sigil]` hold at this pin, and no pin is off its fold.** 6.7.18 folds
-**sigil 3.13.15**, **patra 1.16.6** and **bayan 1.11.1**. agnosai 2.3.7, kavach 3.14.9 and libro 2.11.3
-declare that sigil, libro 2.11.3 declares that patra, and ai-hwaccel 2.5.6 declares that bayan. So every
-commit pin the lock records on a folded module names the bytes `lib/` holds.
+⚠ **One pin is off its fold: libro's patra.** 6.7.24 folds **sigil 3.14.9**, **patra 1.17.3** and **bayan 1.11.7**.
+agnosai 2.8.7 declares that sigil, first, so the lock's sigil pin names the bytes `lib/` holds. libro 2.11.3, the newest,
+is on 6.7.18 and declares patra 1.16.6, and it is the first and only declaration of patra, so the lock pins 1.16.6's
+commit while `lib/patra.cyr` holds the fold's 1.17.3 (`cyrius deps` keeps the stdlib leaf, and `check-clean.sh` holds
+`lib/` to the snapshot). That is the case `docs/architecture/002` names; the fix is a libro release on 6.7.24, then a
+re-pin (roadmap, Upstream). libro's sigil 3.13.15 is a later declaration, and harmless.
 
 ⚠ **The pin and the dep tags move TOGETHER.** `cyrius deps` resolves a declared
   dep's dist on top of the `lib sync --full` snapshot, and `check-clean.sh` allows
@@ -171,16 +175,17 @@ order, the pin and the tags moving together) are in
 
 | dep | pin | how it arrives |
 |---|---|---|
-| `agnosai` | **2.3.7** | direct, `git` + `tag` + `modules` — pins every dep below |
+| `agnosai` | **2.8.7** | direct, `git` + `tag` + `modules` — pins every dep below |
 | `libro` | **2.11.3** | direct since 0.1.7 — the audit chain `src/engine/audit.cyr` calls; listed AFTER agnosai so agnosai's sigil wins the lock |
-| `bote` / `majra` | **3.8.15** / **2.13.0** | transitive via agnosai 2.3.7. Neither repo calls a bote function |
-| `kavach` / `tyche` | **3.14.9** / **1.2.2** | transitive via agnosai 2.3.7 |
-| `ai-hwaccel` | **2.5.6** | transitive via agnosai 2.3.7 |
-| `sigil` | **3.13.15** (folded) | folded stdlib (`[deps].stdlib`); agnosai and libro declare the same 3.13.15 |
-| `patra` | **1.16.6** (folded) | folded stdlib (`[deps].stdlib`); libro declares the same 1.16.6 |
+| `bote` / `majra` | **3.8.15** / **2.13.0** | transitive via agnosai 2.8.7. Neither repo calls a bote function |
+| `kavach` / `tyche` | **3.14.9** / **1.2.2** | transitive via agnosai 2.8.7 |
+| `ai-hwaccel` | **2.5.6** | transitive via agnosai 2.8.7 |
+| `bhava` | **3.1.3** | transitive via agnosai 2.8.7 (since 2.7.0): the personality its scorer measures |
+| `sigil` | **3.14.9** (folded) | folded stdlib (`[deps].stdlib`); agnosai declares the same 3.14.9, libro 3.13.15 after it |
+| `patra` | **1.17.3** (folded) | folded stdlib (`[deps].stdlib`); libro declares 1.16.6, which the lock pins (above) |
 
-`cyrius.lock` — **120 files locked, 9 commit pins** (every dep above), plus a trailing `cyrius 6.7.18`
-line recording the toolchain that wrote it. Every commit pin matches its tag on the GitHub remote.
+`cyrius.lock` — **132 files locked, 10 commit pins** (every dep above). Every commit pin matches its tag on the GitHub
+remote.
 
 ✅ **Both sibling work-arounds are REMOVED** (2026-08-22). patra 1.13.10 stopped
 `patra_init` clobbering the host log level, and libro 2.8.9 stopped a `PatraStore`
@@ -195,13 +200,13 @@ a process kill with no diagnostic).
 
 **M4 complete; M5 complete; M6 started; M9 seeded (0.1.7) with a plugin platform
 (0.1.8), checked by the server and with a crew surface a UI can build on (0.1.9), and its views over
-the real surface (0.1.10)** — 61 files, 24,580 lines, 1,670 top-level definitions (0.4.5; 61 files, 24,267 and 1,630
-at 0.4.4), all `agnostic_*`-prefixed. None of it is generated since 0.4.4: `[embed]` compiles the presets, the pages,
+the real surface (0.1.10)** — 63 files, 26,821 lines, 1,810 top-level definitions (0.4.6; 61 files, 24,580 and 1,670
+at 0.4.5), all `agnostic_*`-prefixed. None of it is generated since 0.4.4: `[embed]` compiles the presets, the pages,
 the manifests and the permission vocabulary in as they stand (ADR 0039).
 
-**Tests: 42 suites, 4,406 assertions, 0 failed** (`cyrius test`, 0.4.5; 4,342 at 0.4.4), plus
-**119 JavaScript tests** (`scripts/check-webgui-js.sh`, Node 20+) — **and the
-same 42 suites natively on aarch64** (Raspberry Pi 4). Their counts match but for `crews_route`, 247 or 248
+**Tests: 43 suites, 4,526 assertions, 0 failed** (`cyrius test`, 0.4.6; 4,406 at 0.4.5), plus
+**121 JavaScript tests** (`scripts/check-webgui-js.sh`, Node 20+) — **and the
+same 43 suites natively on aarch64** (Raspberry Pi 4). Their counts match but for `crews_route`, 247 or 248
 from run to run, because two loops assert once per poll. Gates
 green: `check-symbols.sh` (4 rules — Rule 4, the `lib/`↔`lib/` constant check, is evaluated per
 shipped target since 0.1.7), `check-clean.sh` (also `check-embedded.py`,
@@ -226,13 +231,17 @@ named `ctx`; do not shadow it.
 
 ### M6 — the ledger, and the number that has to reach 0
 
-`src/engine/tools.cyr` holds the ledger of 38 names and what backs each. **2 of 38 resolve; 36 do not**, both pinned by
-`tests/tools.tcyr`. M6 is finished when the unresolved count is 0.
+`src/engine/tools.cyr` holds the ledger of 38 names and what backs each. **10 of 38 resolve; 28 do not** (0.4.6), both
+pinned by `tests/tools.tcyr`. M6 is finished when the unresolved count is 0.
+
+**The first batch is agnostic's own** (0.4.6, ADR 0041): `src/tools/arith.cyr`, eight tools that compute from their call's
+arguments, over `src/tools/common.cyr`, whose reader refuses a call by the path of the first thing wrong. `tests/qa_arith.tcyr`
+pins each answer worked out by hand and holds a call to 0 B on the global heap.
 
 ⚠ **Do not "fix" the gap with a case transform.** `LoadTestingTool` →
-`load_testing` works and `RiskScoringTool` → `risk_scoring` resolves to nothing;
-a transform makes them indistinguishable and books coverage for 36 tools that
-cannot run. The alias table is explicit on purpose, and an entry is a claim that
+`load_testing` works and `VisualRegressionTool` → `visual_regression` resolves to nothing,
+while `DefectPredictionTool` is served by `defect_risk`; a transform makes them indistinguishable and books
+coverage for 28 tools that cannot run. The alias table is explicit on purpose, and an entry is a claim that
 the backend does the job — which is why `ComprehensiveSecurityAssessmentTool` is
 NOT aliased onto `security_audit`.
 
@@ -531,8 +540,13 @@ It is never built or shipped, and it is **not** a specification —
 
 ## Tests
 
-**42 suites, 4,406 assertions, 0 failed** (`cyrius test`, under the 6.7.18 pin, 0.4.5, 2026-11-08),
-with `CYRIUS_DCE=1` as CI runs them. `cyrius coverage --exec` reads 98%. 0.4.5's additions, the rules
+**43 suites, 4,526 assertions, 0 failed** (`cyrius test`, under the 6.7.24 pin, 0.4.6, 2026-12-21),
+with `CYRIUS_DCE=1` as CI runs them. `cyrius coverage --exec` reads 98%, 690 of 702 functions. 0.4.6's additions, the
+rules mutation-checked (24 mutants, CHANGELOG [0.4.6]): `tests/qa_arith.tcyr` (90: the first batch's answers, refusals and
+heap bound), `config/max-crews`, `request/priority-risk`'s high risk, `tenancy/stored-bytes`'s document that is not UTF-8,
+two JavaScript tests over a task's tool calls, `crews/cancel-live`'s 200 cancels as crews end (its wait is caught only on
+the Pi), the boot probe's `risk_scoring` call, and `crews.e2e.mjs`'s tool calls.
+At 0.4.5: 42 suites and 4,406 assertions. Its additions, the rules
 mutation-checked (49 mutants, CHANGELOG [0.4.5]): `tools/gate-target`, `tools/journal`, `tools/result`,
 `tools/engine-name`, `request/tools`, load-test step 9, and the boot probe's real tool call through a gateway.
 At 0.4.4: 42 suites and 4,342 assertions, `webgui/csp` and `webgui/pages` added (96 mutants, CHANGELOG [0.4.4]).
@@ -804,7 +818,7 @@ one wins does not matter. Upstream, and it announces itself.
 
 ## Preset library
 
-**18 documents, 76 agents, 45 distinct agent keys, 2 distinct tool names.**
+**18 documents, 76 agents, 45 distinct agent keys, 10 distinct tool names** (0.4.6; 2 at 0.4.5).
 Checked in at `src/presets/*.json` and compiled in by `[embed]` (0.4.4, ADR 0039), so a document
 cannot go stale. `src/engine/presets.cyr` holds the library's order, and `scripts/check-embedded.py`
 refuses a document left out of the table.
@@ -820,7 +834,8 @@ on every call. Measured live: the listing is **4,416 bytes** and the largest
 single document (`quality-large`) is **7,064**, so the default arena has ample
 headroom and was left unchanged.
 
-⚠ **A preset names only what runs** (0.4.5, ADR 0040): `LoadTestingTool` and `SecurityAssessmentTool` today. The 38 are
+⚠ **A preset names only what runs** (0.4.5, ADR 0040): `LoadTestingTool`, `SecurityAssessmentTool` and, since 0.4.6, the
+first batch's eight, back on the agents that held them at 0.4.4, in their order there. The 38 are
 `agnostic_qa_ledger_*`'s; two of them (`ArtifactManagementTool`, `CIPipelineIntegrationTool`) have no implementation
 anywhere and M6 owes a decision on each.
 
@@ -952,9 +967,12 @@ Dependencies above): patra 1.13.10 stopped `patra_init` stomping the host's log 
 See [`roadmap.md`](roadmap.md), whose *Release plan* sequences 0.2.x to 0.5.x and holds every gap the
 parity review found. `python-port/` is removed once that plan is finished and tagged.
 
-**At 0.4.5:** M6's next piece is writing the tools, each a row in `agnostic_qa_tools_init` and its name back in the presets,
-and the model picker has agnosai's catalog to read. The reviewer preset waits on agnosai 2.4.x's F9, whose tag is not out.
-Tool upload waits for a sandbox, and fleet routes for a fleet.
+**At 0.4.6:** M6's next batch is compliance, the second under M6 in the roadmap. Eleven names and tool upload need the
+user's answer (*Decisions awaiting the user*). agnosai 2.8.7 shipped what four items waited on, so each is now in the 0.4.x
+line: the reviewer preset (2.4.2's hand-off), approvals (F3, which `risk: high` waits for), `hierarchical` (F2) and an
+agent's personality (2.7.0). libro owes a release on 6.7.24 for the patra pin. Fleet routes wait for a fleet.
+
+**At 0.4.5:** M6's next piece was writing the tools, in the batches under M6 in the roadmap.
 
 The notes below were written for M5 and remain true.
 

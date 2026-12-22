@@ -152,9 +152,8 @@ fn _agnostic_crew_doc_in_scope(v, scope: Str): i64 {
 # Whether the stored crew document `doc` belongs to `scope`, read in `a`.
 #
 # A walk that allocates nothing, since the bytes go out as they are (0.2.3). A document the walk
-# refuses is not necessarily unreadable: it holds what the engine reported, and bayan takes
-# bytes that `agnostic_json_kind`'s stricter rule does not, so a crew whose output is not valid
-# UTF-8 stays readable through the parse.
+# refuses is not necessarily unreadable: it holds what the engine reported, and a tool's answer
+# need not be UTF-8. Such a crew stays readable through the parse below.
 fn _agnostic_crew_doc_belongs_a(a, doc: Str, scope: Str): i64 {
     var at = 0;
     var len = 0;
@@ -165,9 +164,35 @@ fn _agnostic_crew_doc_belongs_a(a, doc: Str, scope: Str): i64 {
         if (memeq(at, str_data(scope), len) == 1) { return 1; }
         return 0;
     }
-    var v = bayan_json_v_parse_buf_a(a, str_data(doc), str_len(doc));
+    var v = _agnostic_json_parse_lossy_a(a, str_data(doc), str_len(doc));
     if (v == 0) { return 0; }
     return _agnostic_crew_doc_in_scope(v, scope);
+}
+
+# The `len` bytes at `buf` parsed as JSON in `a`, with each byte that is not UTF-8 read as `?`, or 0 when
+# they are not JSON.
+#
+# ⚠ **bayan refuses a string that is not UTF-8** (1.11.3, cyrius 6.7.21), as JSON has it, and writes one as
+# it finds it, so a stored document it wrote can be one it will not read. Only the copy is changed: the
+# bytes a client is sent are the stored ones. agnosai reads its own crew log the same way.
+fn _agnostic_json_parse_lossy_a(a, buf, len): i64 {
+    var v = bayan_json_v_parse_buf_a(a, buf, len);
+    if (v != 0 || unicode_utf8_valid(buf, len) == 1) { return v; }
+    var text = alloc_via(a, len + 1);
+    if (text == 0) { return 0; }
+    memcpy(text, buf, len);
+    store8(text + len, 0);
+    var cp = 0;
+    var i = 0;
+    while (i < len) {
+        var n = unicode_decode_utf8(text, i, len, &cp);
+        if (n < 0) {
+            store8(text + i, 63);
+            n = 1;
+        }
+        i = i + n;
+    }
+    return bayan_json_v_parse_buf_a(a, text, len);
 }
 
 # The outcome stored for crew `key` from an earlier run, its bytes in `a`, when it belongs to

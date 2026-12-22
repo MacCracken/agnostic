@@ -9,7 +9,8 @@ real socket, and what it says depends on what the task asked for, by a word in t
   say-fenced    the shape inside a code fence
   say-late      prose the first time, the shape once it is re-asked
   use-tool NAME WORD  (when the request offers tools) a call to NAME with WORD as its `target_url` and
-                      its `message`, then `{"verdict":"pass"}` once a tool's result has come back
+                      its `message`, then `{"verdict":"pass"}` once a tool's result has come back. A tool
+                      that takes neither (agnostic's own, 0.4.6) is sent the arguments ARGS holds for it
   anything else `{"verdict":"pass"}`
 
 `GET /v1/models` lists one model and `/v1/models/catalog` is a 404, as an older gateway answers: a
@@ -23,6 +24,13 @@ import re
 import sys
 
 SHAPE = '{"verdict":"pass"}'
+
+# What a model would send each of agnostic's own tools, which take no URL: one call apiece, with an answer
+# worked out by hand in tests/qa_arith.tcyr. risk_scoring's F1 scores (3 x 0.8 + 0.5) / 4 = 0.725.
+ARGS = {
+    "risk_scoring": {"items": [{"id": "F1", "ratings": {"t": 0.8, "b": 0.5}},
+                               {"id": "F2", "ratings": {"t": 0.2, "b": 1}}], "weights": {"t": 3, "b": 1}},
+}
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
@@ -46,7 +54,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         if not asked:
             return None
         word = asked.group(2)
-        arguments = json.dumps({"target_url": word, "message": word, "concurrent_users": 1, "duration_seconds": 1})
+        args = ARGS.get(asked.group(1), {"target_url": word, "message": word, "concurrent_users": 1, "duration_seconds": 1})
+        arguments = json.dumps(args)
         return {"id": "call_1", "type": "function", "function": {"name": asked.group(1), "arguments": arguments}}
 
     def do_GET(self):

@@ -11,7 +11,7 @@ import { loadPage, tick } from './harness.mjs';
 const page = loadPage('src/webgui/plugins/crews/index.html');
 const C = page.get(`({ FILTERS, PAGE_SIZE, mergeFirstPage, paramsFor, listsBefore, validRow, taskTitle, fmtMicro,
   fmtTokens, fmtDuration, CrewList, CrewDetail, CrewsApp, CrewComposer, blankCrew, teamCrewBody, recommendationOf,
-  membersFromPreset, TEAM_MAX })`);
+  membersFromPreset, TEAM_MAX, toolCallsOf, fmtJson })`);
 
 const uuid = (n) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const ACTIVE = ['pending', 'running'];
@@ -643,3 +643,51 @@ test('a plan with no agents shows none', () => {
   assert.equal(d.agents().length, 1);
 });
 
+test('a task\'s tool calls: how each ended, what it was given and what it answered (0.4.6)', () => {
+  const calls = C.toolCallsOf([
+    { id: 'c1', tool: 'risk_scoring', arguments: { items: [] }, effect: 'committed', success: true, result: { count: 1 } },
+    { id: 'c2', tool: 'flaky_tests', arguments: {}, effect: 'unknown', success: false, error: 'runs: is required' },
+    { id: 'c3', tool: 'load_testing', effect: 'none', success: false, error: 'tool call refused: not the task\'s target' },
+    { id: 'c4', tool: 'unknown_tool', asked_for: 'RiskScorer', effect: 'none', success: false, error: 'no such tool' },
+    { id: 'c5', tool: 'quality_trend', success: true, result: 'x'.repeat(9000), flagged: true, held_back: true },
+    null, 'junk', [1], { success: 'yes', tool: 7 },
+  ]);
+  assert.equal(calls.length, 6, 'a record that is no object is left out');
+  assert.deepEqual([...calls.map((c) => c.status)], ['ok', 'error', 'refused', 'refused', 'ok', 'error'],
+    'answered, failed, or never started; and a success that is no boolean is no success');
+  assert.equal(calls[0].args.includes('"items"'), true, 'the arguments, as JSON');
+  assert.equal(calls[0].result.includes('"count": 1'), true, 'and the answer, indented');
+  assert.equal(calls[1].result, '', 'a failure shows no answer');
+  assert.equal(calls[1].error, 'runs: is required', 'but its error');
+  assert.equal(calls[3].asked, 'RiskScorer', 'what the model asked for, when it is not what ran');
+  assert.equal(calls[0].asked, '', 'and nothing when it is');
+  assert.equal(calls[4].result.length, 8000, 'a long answer is cut');
+  assert.equal(calls[4].flagged && calls[4].heldBack, true, 'the scan\'s flags');
+  assert.equal(calls[5].tool, 'unknown_tool', 'a tool of no name is the engine\'s word for one');
+  assert.equal(C.toolCallsOf(undefined).length, 0, 'none is none');
+  assert.equal(C.fmtJson({ a: 1 }, 100), '{\n  "a": 1\n}');
+  assert.equal(C.fmtJson('abcdef', 4), 'abc…');
+});
+
+test('the crew view folds each result\'s tool calls in, and the feed says what was called', async () => {
+  const fake = new FakeAgnostic();
+  const id = fake.addCrew(7, 'running');
+  fake.plans.set(id, { crew_id: id, process: 'sequential', agents: [],
+    tasks: [{ task_id: 't-a', index: 0, description: 'Score the risks', priority: 'normal', dependencies: [] }] });
+  const d = new C.CrewDetail(hostFor(fake), id, { pollMs: 5 });
+  await d.start();
+  fake.emit(id, 'tool_call_started', { task_id: 't-a', call_id: 'c1', tool: 'risk_scoring' });
+  fake.emit(id, 'tool_call_completed', { task_id: 't-a', call_id: 'c1', tool: 'risk_scoring', status: 'ok' });
+  await tick(20);
+  assert.ok(d.events.some((e) => e.text === 'tool · risk_scoring · calls · Score the risks'), 'a call starting');
+  assert.ok(d.events.some((e) => e.text === 'tool · risk_scoring · ok · Score the risks'), 'and how it ended');
+  Object.assign(fake.docs.get(id), { status: 'completed', results: [{ task_id: 't-a', status: 'completed', output: 'done',
+    tool_calls: [{ id: 'c1', tool: 'risk_scoring', arguments: {}, effect: 'committed', success: true, result: { count: 2 } }],
+    tool_calls_dropped: 3 }] });
+  fake.status.set(id, 'completed');
+  await tick(30);
+  assert.equal(d.tasks[0].toolCalls.length, 1, '⭐ the result\'s calls are the task\'s');
+  assert.equal(d.tasks[0].toolCalls[0].status, 'ok');
+  assert.equal(d.tasks[0].toolsDropped, 3, 'and how many it asked for past a turn\'s limit');
+  d.stop && d.stop();
+});

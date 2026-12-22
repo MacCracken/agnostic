@@ -30,7 +30,10 @@
       "backstory": "You are a QA Analyst with 10+ years of experience in performance analytics. You transform raw performance data into clear reports with latency percentiles, throughput analysis, and capacity planning recommendations.",
       "focus": "Performance metrics aggregation, latency analysis, capacity reporting",
       "domain": "quality",
-      "tools": [],
+      "tools": [
+        "DataOrganizationReportingTool",
+        "ReleaseReadinessTool"
+      ],
       "complexity": "medium",
       "celery_queue": "qa_analyst",
       "redis_prefix": "analyst"

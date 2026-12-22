@@ -27,7 +27,7 @@ The version is the one in `VERSION`. Per decision #4 the milestones ship togethe
 | Milestone | Where it stands |
 |---|---|
 | **M0–M5** | Complete: scaffold, the HTTP skeleton, the crew surface on agnosai (in-process, `dist/agnosai.cyr`), agent definitions and presets, persistence on patra behind libro's tamper-evident audit chain, identity and tenancy. |
-| **M6** — QA tools | Running. A crew's agents call what resolves (0.4.5, ADR 0040): 2 of the ledger's 38 names, and a preset names only those. What is left is writing the rest (§8). |
+| **M6** — QA tools | Running. A crew's agents call what resolves (0.4.5, ADR 0040): 10 of the ledger's 38 names since 0.4.6, whose first batch computes from what a call gives it (ADR 0041), and a preset names only those. **This is the next work:** the batches, in order, and the recipe for one tool are in [`roadmap.md`](roadmap.md) under M6, and eleven names need the user's answer first. |
 | **M7** — MCP and A2A | Not started; the target spec revisions are recorded in the roadmap. |
 | **M8** — reports | Not started; HTML, CSV, JSON and PDF, on bayan. |
 | **M9** — WebGUI | Built: the shell at `/ui`, a plugin platform the server enforces (ADRs 0004–0007, 0010), and the Crews, Library, Audit trail and Swarm Command views. Owed: streaming events, reports, the approval roll-up (agnosai F3). |
@@ -176,7 +176,7 @@ records all three, and they apply to M4's tables just as much.
   itself, which cannot require a credential; a per-IP bucket and the Argon2 pool
   cap stand in front of it.
 - ⏳ **§3.15 — now MEASURED, not yet closed.** `src/engine/tools.cyr` resolves the
-  38-name manifest against the engine's registry: **2 resolve, 36 do not**, pinned
+  38-name manifest against the engine's registry: **10 resolve, 28 do not** (0.4.6), pinned
   by `tests/tools.tcyr`. A miss returns 0 and the caller refuses — never a
   silently smaller agent. Closing it is blocked on the registry-ownership decision
   in §8.
@@ -488,11 +488,11 @@ change.
 ## 8. M6: the ledger, the registry and what a tool is
 
 **agnostic owns the registry and hands it to the orchestrator** (ADR 0040). `src/engine/tools.cyr` holds the ledger of 38
-names and the table from a name to the engine tool behind it: **2 of 38 resolve; 36 do not**, pinned by `tests/tools.tcyr`.
+names and the table from a name to the engine tool behind it: **10 of 38 resolve; 28 do not**, pinned by `tests/tools.tcyr`.
+Eight of the ten are agnostic's own, in `src/tools/arith.cyr` (0.4.6, ADR 0041).
 M6 is finished when the unresolved count reaches 0.
 
-Writing a tool is one function pair (`agnosai_tool_new`; agnosai's `docs/guides/adding-tools.md`), a row in
-`agnostic_qa_tools_init`, its registration in `agnostic_qa_catalog_init`, and its name back in the presets.
+What each of the 28 is, the order to write them in, and the steps for one tool are in [`roadmap.md`](roadmap.md) under M6.
 
 Two things that are already decided and should not be re-opened:
 

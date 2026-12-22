@@ -40,7 +40,10 @@
       "backstory": "You are a bulk test execution specialist focused on running large-scale regression suites efficiently. You optimize parallel test runs, detect flaky tests, and ensure fast feedback loops for enterprise CI/CD pipelines.",
       "focus": "Bulk test execution, parallel runs, regression optimization, flaky test detection",
       "domain": "quality",
-      "tools": [],
+      "tools": [
+        "TestExecutionOptimizerTool",
+        "FlakyTestDetectionTool"
+      ],
       "complexity": "medium",
       "celery_queue": "junior_qa",
       "redis_prefix": "junior"
@@ -53,7 +56,14 @@
       "backstory": "You are a Quality Intelligence Analyst with deep expertise in data-driven quality assessment. You apply predictive analytics, identify quality trends, and use ML-driven approaches to forecast defect likelihood and release readiness.",
       "focus": "Advanced analytics, predictive quality, trend analysis, ML-driven insights",
       "domain": "quality",
-      "tools": [],
+      "tools": [
+        "DataOrganizationReportingTool",
+        "TestTraceabilityTool",
+        "DefectPredictionTool",
+        "QualityTrendAnalysisTool",
+        "RiskScoringTool",
+        "ReleaseReadinessTool"
+      ],
       "complexity": "high",
       "celery_queue": "qa_analyst",
       "redis_prefix": "analyst"

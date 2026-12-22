@@ -257,8 +257,27 @@ fn test_parse_gpu_tools() {
     assert_eq(agnostic_config_parse_gpu_tools(str_from("1")), 0 - 1, "a number too");
 }
 
+# How many crews the engine runs at once (0.4.6): agnosai 2.4.1 enforces it, so 0 would run none.
+fn test_parse_max_crews() {
+    test_group("config/max-crews");
+    assert_eq(agnostic_config_parse_max_crews(str_from("1")), 1, "one at a time");
+    assert_eq(agnostic_config_parse_max_crews(str_from("1000")), 1000, "up to a thousand");
+    assert_eq(agnostic_config_parse_max_crews(str_from("0")), 0 - 1, "⭐ none refuses to start: every crew would wait");
+    assert_eq(agnostic_config_parse_max_crews(str_from("1001")), 0 - 1, "past the cap refuses to start");
+    assert_eq(agnostic_config_parse_max_crews(str_from("ten")), 0 - 1, "and so does a word");
+    assert_eq(agnostic_config_parse_max_crews(str_from("")), 0 - 1, "or nothing");
+    assert_eq(agnostic_config_max_crews(0), AGNOSTIC_DEFAULT_MAX_CREWS, "a null block runs the engine's default");
+    assert_eq(AGNOSTIC_DEFAULT_MAX_CREWS, 10, "which is ten");
+    var c = agnostic_config_from_env();
+    store64(c + AGNOSTIC_CFG_MAX_CREWS, 0 - 1);
+    assert_eq(agnostic_config_invalid(c), 1, "⭐ a refused value stops the server");
+    store64(c + AGNOSTIC_CFG_MAX_CREWS, 4);
+    assert_eq(agnostic_config_max_crews(c), 4, "and one in range reads back");
+}
+
 fn main() {
     alloc_init();
+    test_parse_max_crews();
     test_parse_target_hosts();
     test_parse_gpu_tools();
     test_parse_auth();

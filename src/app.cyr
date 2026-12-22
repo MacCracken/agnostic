@@ -92,6 +92,9 @@ include "src/engine/request.cyr"
 include "src/engine/presets.cyr"
 # The QA tool vocabulary, resolved against the engine's registry. Reads
 # `presets`' tool union, so it follows it.
+# M6's QA tools (0.4.6, ADR 0041): what `src/engine/tools.cyr` registers and maps the ledger's names to.
+include "src/tools/common.cyr"
+include "src/tools/arith.cyr"
 include "src/engine/tools.cyr"
 include "src/engine/gpu.cyr"
 include "src/engine/crew.cyr"

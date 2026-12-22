@@ -1,0 +1,436 @@
+# agnostic/tools/common — what agnostic's QA tools share (M6, 0.4.6, ADR 0041).
+#
+# ## A tool computes from what it is given
+#
+# Much of the former code computed nothing: constants, one hard-coded state machine, samples invented
+# when the caller gave none. A tool here answers from its arguments or from its target, and an
+# argument that is missing or malformed is an error that names it, never a default that hides it.
+#
+# ## A model wrote the arguments
+#
+# So every list and every string is capped, and the first thing wrong is answered by its path, as
+# `items[3].ratings.schedule: must be a number from 0 to 1`. The model reads the error and can mend
+# the call. A text it sent is quoted back cut short, with every byte that is not printable ASCII as `?`.
+#
+# ## Everything a call builds goes in its allocator
+#
+# `agnosai_tool_input_alloc(input)` is the call's arena on the tool loop, so a call leaves nothing on
+# the global heap. Every function here takes or reads that allocator; none calls a global form.
+#
+# ## An answer fits one result
+#
+# The loop cuts a result at 32 KiB. A list is answered worst first and shown up to a cap, with how many
+# were left out, so the cut never falls inside one.
+
+# The longest id, name or title a tool takes.
+var AGNOSTIC_TOOL_NAME_MAX = 128;
+
+# How many entries of one list an answer shows.
+var AGNOSTIC_TOOL_SHOWN = 50;
+
+# One call's argument reader: the call's allocator, the first thing found wrong, and where the
+# reader is, as a list's name and an index into it, or 0 at the top.
+enum AgnosticToolReadOff {
+    AGNOSTIC_TOOLRD_ALLOC = 0;
+    AGNOSTIC_TOOLRD_ERR   = 8;
+    AGNOSTIC_TOOLRD_LIST  = 16;
+    AGNOSTIC_TOOLRD_INDEX = 24;
+    AGNOSTIC_TOOLRD_INPUT = 32;
+    AGNOSTIC_TOOLRD_SIZE  = 40;
+}
+
+# A reader for the call `input`, in its allocator, or 0 when that is exhausted.
+fn _agnostic_tr_new(input): i64 {
+    var a = agnosai_tool_input_alloc(input);
+    var rd = alloc_via(a, AGNOSTIC_TOOLRD_SIZE);
+    if (rd == 0) { return 0; }
+    store64(rd + AGNOSTIC_TOOLRD_ALLOC, a);
+    store64(rd + AGNOSTIC_TOOLRD_ERR, 0);
+    store64(rd + AGNOSTIC_TOOLRD_LIST, 0);
+    store64(rd + AGNOSTIC_TOOLRD_INDEX, 0);
+    store64(rd + AGNOSTIC_TOOLRD_INPUT, input);
+    return rd;
+}
+
+# The call's allocator.
+fn _agnostic_tr_a(rd): i64 {
+    return load64(rd + AGNOSTIC_TOOLRD_ALLOC);
+}
+
+# 1 once the reader has found something wrong.
+fn _agnostic_tr_failed(rd): i64 {
+    if (load64(rd + AGNOSTIC_TOOLRD_ERR) != 0) { return 1; }
+    return 0;
+}
+
+# Read inside `list`'s entry `idx` from here on, or at the top when `list` is 0.
+fn _agnostic_tr_at(rd, list, idx): i64 {
+    store64(rd + AGNOSTIC_TOOLRD_LIST, list);
+    store64(rd + AGNOSTIC_TOOLRD_INDEX, idx);
+    return 0;
+}
+
+# The parameter `key` of the call, a bayan value, or 0 when the call left it out.
+fn _agnostic_tr_param(rd, key): i64 {
+    return agnosai_tool_input_get(load64(rd + AGNOSTIC_TOOLRD_INPUT), str_from_a(_agnostic_tr_a(rd), key));
+}
+
+# `s` quoted onto `sb`, cut at 64 bytes, each byte that is not printable ASCII as `?`.
+fn _agnostic_tr_quote_a(a, sb, s: Str): i64 {
+    var n = str_len(s);
+    var cut = 0;
+    if (n > 64) { n = 64; cut = 1; }
+    str_builder_putc_a(a, sb, 39);
+    var i = 0;
+    while (i < n) {
+        var c = load8(str_data(s) + i) & 255;
+        if (c < 32 || c > 126) { c = 63; }
+        str_builder_putc_a(a, sb, c);
+        i = i + 1;
+    }
+    if (cut == 1) { str_builder_add_cstr_a(a, sb, "..."); }
+    str_builder_putc_a(a, sb, 39);
+    return 0;
+}
+
+# Note the first thing wrong, as `<where>.<key>: <why>[<s quoted>][<n>]<tail>`; `s` is left out when 0,
+# and `n` when it is -1. Answers 0, so a reader can `return` it as its value.
+fn _agnostic_tr_fail_full(rd, key, why, s: Str, n, tail): i64 {
+    if (load64(rd + AGNOSTIC_TOOLRD_ERR) != 0) { return 0; }
+    var a = _agnostic_tr_a(rd);
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { return 0; }
+    var list = load64(rd + AGNOSTIC_TOOLRD_LIST);
+    if (list != 0) {
+        str_builder_add_cstr_a(a, sb, list);
+        str_builder_putc_a(a, sb, 91);
+        str_builder_add_int_a(a, sb, load64(rd + AGNOSTIC_TOOLRD_INDEX));
+        str_builder_putc_a(a, sb, 93);
+        if (key != 0) { str_builder_putc_a(a, sb, 46); }
+    }
+    if (key != 0) { str_builder_add_cstr_a(a, sb, key); }
+    str_builder_add_cstr_a(a, sb, ": ");
+    str_builder_add_cstr_a(a, sb, why);
+    if (s != 0) { _agnostic_tr_quote_a(a, sb, s); }
+    if (n != 0 - 1) { str_builder_add_int_a(a, sb, n); }
+    if (tail != 0) { str_builder_add_cstr_a(a, sb, tail); }
+    var msg = str_builder_build_a(a, sb);
+    if (msg == 0) { msg = str_from_a(a, "the arguments could not be read"); }
+    store64(rd + AGNOSTIC_TOOLRD_ERR, msg);
+    return 0;
+}
+
+# Note `<where>.<key>: <why>`. Answers 0.
+fn _agnostic_tr_fail(rd, key, why): i64 {
+    return _agnostic_tr_fail_full(rd, key, why, 0, 0 - 1, 0);
+}
+
+# Note `<where>.<key>: <why><n><tail>`. Answers 0.
+fn _agnostic_tr_fail_n(rd, key, why, n, tail): i64 {
+    return _agnostic_tr_fail_full(rd, key, why, 0, n, tail);
+}
+
+# Note `<where>.<key>: <why>'<s>'<tail>`. Answers 0.
+fn _agnostic_tr_fail_s(rd, key, why, s: Str, tail): i64 {
+    return _agnostic_tr_fail_full(rd, key, why, s, 0 - 1, tail);
+}
+
+# The call's answer for what the reader found wrong.
+fn _agnostic_tr_refuse(rd): i64 {
+    var a = _agnostic_tr_a(rd);
+    var msg = load64(rd + AGNOSTIC_TOOLRD_ERR);
+    if (msg == 0) { msg = str_from_a(a, "the arguments could not be read"); }
+    return agnosai_tool_output_err_a(a, msg);
+}
+
+# The call's answer when its allocator is exhausted. The global heap is the only place left to say so.
+fn _agnostic_tool_exhausted(input): i64 {
+    return agnosai_tool_output_err_a(agnosai_tool_input_alloc(input), str_from("the call ran out of memory"));
+}
+
+# `v` as a list of 1 to `max` entries, or 0. When `v` is absent (0), a `required` list fails and an
+# optional one answers 0 with nothing noted.
+fn _agnostic_tr_list(rd, v, key, required, max): i64 {
+    if (v == 0) {
+        if (required == 1) { return _agnostic_tr_fail(rd, key, "is required"); }
+        return 0;
+    }
+    if (bayan_json_v_is_arr(v) != 1) { return _agnostic_tr_fail(rd, key, "must be a list"); }
+    var n = bayan_json_v_arr_len(v);
+    if (n == 0) { return _agnostic_tr_fail(rd, key, "must not be empty"); }
+    if (n > max) { return _agnostic_tr_fail_n(rd, key, "must hold at most ", max, " entries"); }
+    return v;
+}
+
+# `v` as an object, or 0, with the same rule for absence as a list.
+fn _agnostic_tr_object(rd, v, key, required): i64 {
+    if (v == 0) {
+        if (required == 1) { return _agnostic_tr_fail(rd, key, "is required"); }
+        return 0;
+    }
+    if (bayan_json_v_is_obj(v) != 1) { return _agnostic_tr_fail(rd, key, "must be an object"); }
+    return v;
+}
+
+# `v` as a text of 1 to `max` bytes, or 0, with the same rule for absence.
+fn _agnostic_tr_str(rd, v, key, required, max): i64 {
+    if (v == 0) {
+        if (required == 1) { return _agnostic_tr_fail(rd, key, "is required"); }
+        return 0;
+    }
+    if (bayan_json_v_is_str(v) != 1) { return _agnostic_tr_fail(rd, key, "must be a string"); }
+    var s = bayan_json_v_str(v);
+    if (str_len(s) == 0) { return _agnostic_tr_fail(rd, key, "must not be empty"); }
+    if (str_len(s) > max) { return _agnostic_tr_fail_n(rd, key, "must be at most ", max, " bytes"); }
+    return s;
+}
+
+# Whether `v` is a JSON number of any kind.
+fn _agnostic_tr_is_num(v): i64 {
+    if (bayan_json_v_is_int(v) == 1) { return 1; }
+    if (bayan_json_v_is_float(v) == 1) { return 1; }
+    if (bayan_json_v_is_uint(v) == 1) { return 1; }
+    return 0;
+}
+
+# `v` as a number from `lo` to `hi`, or `dflt` when it is absent. `range` says the bounds in words,
+# as ` from 0 to 1`, for the error.
+fn _agnostic_tr_num(rd, v, key, lo: f64, hi: f64, dflt: f64, range): f64 {
+    if (v == 0) { return dflt; }
+    var x: f64 = dflt;
+    if (_agnostic_tr_is_num(v) == 1) { x = bayan_json_v_float(v); }
+    if (_agnostic_tr_is_num(v) != 1 || x < lo || x > hi) {
+        _agnostic_tr_fail_full(rd, key, "must be a number", 0, 0 - 1, range);
+        return dflt;
+    }
+    return x;
+}
+
+# `v`, the entry `name` of the object `parent`, as a number from `lo` to `hi`. Fails, as
+# `<parent>: '<name>' must be a number<range>`, when it is absent too.
+fn _agnostic_tr_num_named(rd, v, parent, name: Str, lo: f64, hi: f64, range): f64 {
+    var x: f64 = 0.0;
+    if (v != 0 && _agnostic_tr_is_num(v) == 1) { x = bayan_json_v_float(v); }
+    if (v == 0 || _agnostic_tr_is_num(v) != 1 || x < lo || x > hi) {
+        var a = _agnostic_tr_a(rd);
+        var sb = str_builder_new_a(a);
+        str_builder_add_cstr_a(a, sb, " must be a number");
+        str_builder_add_cstr_a(a, sb, range);
+        var tail = str_builder_build_a(a, sb);
+        if (tail == 0) { _agnostic_tr_fail(rd, parent, "holds a value that is no number in range"); }
+        else { _agnostic_tr_fail_full(rd, parent, "", name, 0 - 1, str_data(tail)); }
+        return 0.0;
+    }
+    return x;
+}
+
+# `v` as true or false, or `dflt` when it is absent.
+fn _agnostic_tr_bool(rd, v, key, dflt): i64 {
+    if (v == 0) { return dflt; }
+    if (bayan_json_v_is_bool(v) != 1) { return _agnostic_tr_fail(rd, key, "must be true or false"); }
+    return bayan_json_v_bool(v);
+}
+
+# `v` as the index of one of `words`, a space-separated list, or `dflt` when it is absent.
+fn _agnostic_tr_word(rd, v, key, words, dflt): i64 {
+    if (v == 0) { return dflt; }
+    if (bayan_json_v_is_str(v) == 1) {
+        var s = bayan_json_v_str(v);
+        var at = 0;
+        var idx = 0;
+        var i = 0;
+        var n = strlen(words);
+        while (i <= n) {
+            if (i == n || load8(words + i) == 32) {
+                if (i - at == str_len(s)) {
+                    if (memeq(words + at, str_data(s), i - at) == 1) { return idx; }
+                }
+                idx = idx + 1;
+                at = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+    var a = _agnostic_tr_a(rd);
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "must be one of ");
+    var j = 0;
+    var m = strlen(words);
+    while (j < m) {
+        if (load8(words + j) == 32) { str_builder_add_cstr_a(a, sb, ", "); }
+        else { str_builder_putc_a(a, sb, load8(words + j)); }
+        j = j + 1;
+    }
+    var why = str_builder_build_a(a, sb);
+    if (why == 0) { return _agnostic_tr_fail(rd, key, "is not a word it takes"); }
+    _agnostic_tr_fail(rd, key, str_data(why));
+    return dflt;
+}
+
+# A map from text to an index in `a`: `_agnostic_tool_index_put` and `_agnostic_tool_index_get`.
+fn _agnostic_tool_index_new(a): i64 {
+    return map_new_str_a(a);
+}
+
+# Put `key` at `idx`. Answers 1, or 0 when `key` is there already.
+fn _agnostic_tool_index_put(a, m, key: Str, idx): i64 {
+    if (map_get(m, key) != 0) { return 0; }
+    map_set_a(a, m, key, idx + 1);
+    return 1;
+}
+
+# Where `key` is, or -1.
+fn _agnostic_tool_index_get(m, key: Str): i64 {
+    return map_get(m, key) - 1;
+}
+
+# `x` rounded to 3 decimals, a half away from zero as a reader rounds it, and a negative zero as zero.
+fn _agnostic_round3(x: f64): f64 {
+    var t: f64 = f64_round_ties_away(x * 1000.0);
+    var r: f64 = t / 1000.0;
+    if (r == 0.0) { return 0.0; }
+    return r;
+}
+
+# 10 to the power `k`, for |k| below 400.
+fn _agnostic_pow10(k): f64 {
+    var p: f64 = 1.0;
+    var i = 0;
+    if (k >= 0) {
+        while (i < k) { p = p * 10.0; i = i + 1; }
+        return p;
+    }
+    while (i < 0 - k) { p = p / 10.0; i = i + 1; }
+    return p;
+}
+
+# `x` rounded to 6 significant digits, for a value of any size: a mean, a slope.
+fn _agnostic_sig6(x: f64): f64 {
+    if (x == 0.0) { return 0.0; }
+    if (f64_is_finite(x) == 0) { return x; }
+    var m: f64 = x;
+    if (m < 0.0) { m = 0.0 - m; }
+    var lm: f64 = f64_ln(m);
+    var l10: f64 = f64_ln(10.0);
+    var q: f64 = lm / l10;
+    var e = f64_to(f64_floor(q));
+    if (m >= _agnostic_pow10(e + 1)) { e = e + 1; }
+    if (m < _agnostic_pow10(e)) { e = e - 1; }
+    var k = 5 - e;
+    var r: f64 = 0.0;
+    if (k >= 0) {
+        var up: f64 = _agnostic_pow10(k);
+        var tu: f64 = f64_round_ties_away(x * up);
+        r = tu / up;
+    } else {
+        var down: f64 = _agnostic_pow10(0 - k);
+        var td: f64 = f64_round_ties_away(x / down);
+        r = td * down;
+    }
+    if (r == 0.0) { return 0.0; }
+    return r;
+}
+
+# An object of the answer, in `a`.
+fn _agnostic_to_obj(a): i64 {
+    return bayan_json_v_obj_new_a(a);
+}
+
+# Set `key` of `o` to the bayan value `v`.
+fn _agnostic_to_set(a, o, key, v): i64 {
+    bayan_json_v_obj_set_a(a, o, str_from_a(a, key), v);
+    return o;
+}
+
+# Set `key` of `o` to the integer `n`.
+fn _agnostic_to_int(a, o, key, n): i64 {
+    return _agnostic_to_set(a, o, key, bayan_json_v_int_new_a(a, n));
+}
+
+# Set `key` of `o` to the number `x`, as it is.
+fn _agnostic_to_num(a, o, key, x: f64): i64 {
+    return _agnostic_to_set(a, o, key, bayan_json_v_float_new_a(a, x));
+}
+
+# Set `key` of `o` to `x` rounded to 3 decimals: a score, a rate, a share.
+fn _agnostic_to_r3(a, o, key, x: f64): i64 {
+    return _agnostic_to_set(a, o, key, bayan_json_v_float_new_a(a, _agnostic_round3(x)));
+}
+
+# Set `key` of `o` to the text `s`.
+fn _agnostic_to_str(a, o, key, s: Str): i64 {
+    return _agnostic_to_set(a, o, key, bayan_json_v_str_new_a(a, s));
+}
+
+# Set `key` of `o` to the text of the C string `s`.
+fn _agnostic_to_cstr(a, o, key, s): i64 {
+    return _agnostic_to_set(a, o, key, bayan_json_v_str_new_a(a, str_from_a(a, s)));
+}
+
+# Set `key` of `o` to true or false.
+fn _agnostic_to_bool(a, o, key, b): i64 {
+    return _agnostic_to_set(a, o, key, bayan_json_v_bool_new_a(a, b));
+}
+
+# The `idx`th word of `words`, a space-separated list, as a Str of its own in `a`, NUL-terminated.
+fn _agnostic_tool_word_at(a, words, idx): i64 {
+    var at = 0;
+    var k = 0;
+    var i = 0;
+    var n = strlen(words);
+    while (i <= n) {
+        if (i == n || load8(words + i) == 32) {
+            if (k == idx) {
+                var buf = alloc_via(a, i - at + 1);
+                if (buf == 0) { return 0; }
+                memcpy(buf, words + at, i - at);
+                store8(buf + i - at, 0);
+                return str_new_a(a, buf, i - at);
+            }
+            k = k + 1;
+            at = i + 1;
+        }
+        i = i + 1;
+    }
+    return str_from_a(a, "");
+}
+
+# `n` as an f64, typed, so arithmetic on it is float arithmetic.
+fn _agnostic_f(n): f64 {
+    var x: f64 = f64_from(n);
+    return x;
+}
+
+# Sort the `n` words at `ptr` with `cmp(ctx, x, y)`, stably, in `a`. Answers 0, or -1 when the scratch
+# could not be had, with the words in their given order.
+fn _agnostic_tool_sort(a, ptr, n, cmp, ctx): i64 {
+    if (n < 2) { return 0; }
+    var tmp = alloc_via(a, n * 8);
+    if (tmp == 0) { return 0 - 1; }
+    return sort_stable_words(ptr, n, tmp, cmp, ctx);
+}
+
+# A list of what `make(a, ctx, word)` builds for each of the first `AGNOSTIC_TOOL_SHOWN` of the `n`
+# words at `ptr`, set on `o` as `key`, and how many more there were as `<key>_omitted` when any were.
+fn _agnostic_to_list(a, o, key, ptr, n, make, ctx): i64 {
+    var arr = bayan_json_v_arr_new_a(a);
+    var shown = n;
+    if (shown > AGNOSTIC_TOOL_SHOWN) { shown = AGNOSTIC_TOOL_SHOWN; }
+    var i = 0;
+    while (i < shown) {
+        bayan_json_v_arr_push_a(a, arr, fncall3(make, a, ctx, load64(ptr + i * 8)));
+        i = i + 1;
+    }
+    _agnostic_to_set(a, o, key, arr);
+    if (n > shown) {
+        var sb = str_builder_new_a(a);
+        str_builder_add_cstr_a(a, sb, key);
+        str_builder_add_cstr_a(a, sb, "_omitted");
+        bayan_json_v_obj_set_a(a, o, str_builder_build_a(a, sb), bayan_json_v_int_new_a(a, n - shown));
+    }
+    return o;
+}
+
+# The words for priority and severity, highest first, so a lower index is the more urgent.
+var AGNOSTIC_TOOL_PRIORITIES = "critical high medium low";
+var AGNOSTIC_TOOL_SEVERITIES = "critical high medium low info";

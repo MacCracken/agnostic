@@ -8,7 +8,7 @@ version = "${file:VERSION}"
 description = "QA agent platform: crews, QA tools, reports and a WebGUI over AgnosAI"
 license = "GPL-3.0-only"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -22,7 +22,7 @@ stdlib = [
     "fnptr", "freelist", "hashmap", "callback", "chrono", "math",
     "atomic", "sync", "thread", "thread_local", "ct", "keccak", "random", "sha1",
     "mmap", "dynlib", "fdlopen", "async", "bayan",
-    "net", "http", "tls", "sakshi", "sandhi", "patra", "sigil",
+    "net", "http", "tls", "sakshi", "sandhi", "patra", "sigil", "unicode/utf8", "sort",
 ]
 
 [embed]
@@ -62,7 +62,7 @@ stdlib = ["assert", "bench"]
 
 [deps.agnosai]
 git = "https://github.com/MacCracken/agnosai.git"
-tag = "2.3.7"
+tag = "2.8.7"
 modules = ["dist/agnosai.cyr"]
 
 [deps.libro]

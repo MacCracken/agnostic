@@ -24,14 +24,11 @@
 #
 # ## The dependency graph is validated here, and that is load-bearing
 #
-# `agnostic_crew_req_has_cycle_a` is not politeness. `agnosai_crew_runner_run`
-# returns 0 on its error arm — a cyclic DAG, or a dependency naming a task the spec
-# does not hold — and on that arm `_agnosai_orch_finish_err` stores **no outcome**:
-# since agnosai 2.1.5 (its ADR 022) it puts back the PENDING that
-# `_agnosai_orch_register` seeded and the run had moved to RUNNING. The blocking
-# caller sees the 0 and can report a 500; `_agnosai_orch_submit_thread` discards
-# it. Submitting such a graph through the async path therefore produces a crew
-# that reports `pending` forever.
+# `agnostic_crew_req_has_cycle_a` is not politeness. A cyclic DAG, or a dependency naming a task
+# the spec does not hold, is the runner's error arm. Since agnosai 2.4.0 that arm ends the crew
+# `failed` (`invalid_dag`) and sends `crew_completed`; through 2.3.x it stored **no outcome** and
+# put back the PENDING the registry had seeded, so such a crew reported `pending` forever. Refused
+# here, the caller is told which task closes the cycle, and no crew is spent finding out.
 #
 # Rejecting the cycle here, with every dependency a range-checked index into the
 # request's own tasks, makes that arm unreachable through Agnostic — since agnosai
@@ -175,11 +172,9 @@ fn agnostic_process_to_wire(p): i64 {
 # and nothing says so. That is a silent default of exactly the kind this port
 # refuses; an unrecognised mode is a 400 naming it.
 #
-# `hierarchical` is deliberately absent. The engine accepts the mode, warns
-# "hierarchical mode not yet implemented", and runs sequentially  #skip-lint: quotes the engine's own warning
-# — so accepting the word here would advertise a mode Agnostic does not have and
-# silently give the caller a different one. Tracked as agnosai F2 (roadmap, "Waiting on
-# agnosai"); it becomes acceptable the day the engine implements it.
+# `hierarchical` is absent. agnosai 2.4.3 implements it (its F2), with a manager named by its agent
+# key, and agnostic has no way yet to say which agent manages: accepting the word would give the
+# caller a crew no one manages. The roadmap holds it (0.4.x).
 fn agnostic_process_from_wire(s: Str): i64 {
     if (str_eq_cstr(s, "sequential") == 1) { return AGNOSTIC_PROCESS_SEQUENTIAL; }
     if (str_eq_cstr(s, "parallel") == 1)   { return AGNOSTIC_PROCESS_PARALLEL; }
@@ -1052,6 +1047,7 @@ fn agnostic_crew_req_in_a(a, al, v, agents, out): i64 {
 enum AgnosticUnforwarded {
     AGNOSTIC_UNFORWARDED_FOCUS      = 1;
     AGNOSTIC_UNFORWARDED_DELEGATION = 2;
+    AGNOSTIC_UNFORWARDED_RISK_HIGH  = 4;   # a task's `risk: high` (0.4.6)
 }
 
 # Which retained-but-unforwarded fields this submission's agents carry, as
@@ -1061,16 +1057,23 @@ enum AgnosticUnforwarded {
 # one of five agents needs to know it shaped nothing; which agent carried it is
 # already visible in what they sent. Read from the decoded agents and not the body, because a
 # stored definition an agent names carries them too. Kept with the crew, so a replay says what the
-# crew it replays carried.
+# crew it replays carried. A task's `risk: high` is the one task field among them (0.4.6).
 fn agnostic_crew_req_unforwarded_bits(r): i64 {
-    var agents = agnostic_crew_req_agents(r);
-    if (agents == 0) { return 0; }
     var bits = 0;
+    var agents = agnostic_crew_req_agents(r);
     var i = 0;
-    while (i < vec_len(agents)) {
+    while (agents != 0 && i < vec_len(agents)) {
         var d = vec_get(agents, i);
         if (agnostic_agent_def_focus(d) != 0) { bits = bits | AGNOSTIC_UNFORWARDED_FOCUS; }
         if (agnostic_agent_def_delegation(d) != AGNOSTIC_REQ_UNSET) { bits = bits | AGNOSTIC_UNFORWARDED_DELEGATION; }
+        i = i + 1;
+    }
+    var tasks = agnostic_crew_req_tasks(r);
+    i = 0;
+    while (tasks != 0 && i < vec_len(tasks)) {
+        if (agnostic_task_req_risk(vec_get(tasks, i)) == AGNOSAI_RISK_HIGH) {
+            bits = bits | AGNOSTIC_UNFORWARDED_RISK_HIGH;
+        }
         i = i + 1;
     }
     return bits;
@@ -1086,6 +1089,9 @@ fn agnostic_unforwarded_value_a(a, bits): i64 {
     }
     if ((bits & AGNOSTIC_UNFORWARDED_DELEGATION) != 0) {
         bayan_json_v_arr_push_a(a, arr, bayan_json_v_str_new_a(a, AGNOSTIC_JK_DELEGATION));
+    }
+    if ((bits & AGNOSTIC_UNFORWARDED_RISK_HIGH) != 0) {
+        bayan_json_v_arr_push_a(a, arr, bayan_json_v_str_new_a(a, AGNOSTIC_JK_RISK));
     }
     return arr;
 }
@@ -1189,8 +1195,11 @@ fn agnostic_crew_spec_build(r): i64 {
         # default ever moves.
         var p = agnostic_task_req_priority(tr);
         if (p != AGNOSTIC_REQ_UNSET) { agnosai_task_with_priority(t, p); }
+        # ⚠ **`high` is kept and not forwarded** (0.4.6). agnosai 2.4.0 holds a high-risk task for a
+        # reviewer, and agnostic cannot take a decision yet, so the task would wait out the gate and
+        # fail. `unforwarded` names it.
         var rk = agnostic_task_req_risk(tr);
-        if (rk != AGNOSTIC_REQ_UNSET) { agnosai_task_with_risk(t, rk); }
+        if (rk != AGNOSTIC_REQ_UNSET && rk != AGNOSAI_RISK_HIGH) { agnosai_task_with_risk(t, rk); }
         _agnostic_task_spec_hints(al, t, tr, agnostic_crew_req_target(r));
         var schema = agnostic_task_req_output_schema(tr);
         if (schema != 0) { agnosai_task_with_output_schema(t, schema); }

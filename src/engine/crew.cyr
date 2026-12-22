@@ -341,13 +341,12 @@ fn agnostic_qa_journal(): i64 {
 fn agnostic_engine_init(cfg): i64 {
     if (_agnostic_orchestrator != 0) { return 1; }
 
-    # `agnosai_resource_budget_default` sets no token, cost or duration ceiling
-    # and 10 concurrent tasks. The duration is the one Agnostic overrides: left
-    # unset, `agnosai_orchestrator_timeout_secs` substitutes the oracle's
-    # one-hour fallback, which is a long time for a worker to be committed to a
-    # crew nobody is waiting for any more.
+    # No token or cost ceiling. The duration is agnostic's: left unset,
+    # `agnosai_orchestrator_timeout_secs` substitutes the oracle's one-hour fallback, which is a
+    # long time for a worker to be committed to a crew nobody is waiting for any more. The last slot
+    # is how many crews run at once (agnosai 2.4.1, its F5): one past it waits `pending`, in turn.
     var budget = agnosai_resource_budget_new(AGNOSAI_NO_LIMIT, AGNOSAI_NO_LIMIT,
-      agnostic_config_crew_timeout_secs(cfg), AGNOSTIC_ENGINE_BUDGET_CONC);
+      agnostic_config_crew_timeout_secs(cfg), agnostic_config_max_crews(cfg));
     if (budget == 0) { return 0; }
 
     var o = agnosai_orchestrator_new(budget);
@@ -528,6 +527,9 @@ fn agnostic_crew_submit_owned_a(a, r, out_entry, scope: Str, idem: Str, fprint: 
     # reset before an asynchronous crew runs — and serialises none of it. 0 on a thread with
     # no request (a suite, the collector) leaves the crew a root trace of its own.
     agnosai_crew_with_trace_parent(spec, agnostic_trace_current());
+    # The parent is this process's own server span, not a header's (agnosai 2.6.2 reads a bare
+    # traceparent as another process's).
+    agnosai_crew_with_trace_local(spec, 1);
 
     # Minted by `agnosai_crew_new`, i.e. by the engine. Agnostic generates no
     # crew ids — see the module header.
@@ -548,17 +550,15 @@ fn agnostic_crew_submit_owned_a(a, r, out_entry, scope: Str, idem: Str, fprint: 
     agnostic_ledger_set_plan(entry, spec, agnostic_engine_mode());
     if (out_entry != 0) { store64(out_entry, entry); }
 
-    # 0 means the detached thread could not be created. The engine has already
-    # registered the crew as PENDING and nothing will ever move it, so the
-    # ledger latches the failure here — otherwise a poller would be told
-    # `pending` forever about a crew that will never run.
+    # 0 means the crew will not run: its thread could not be created, or (agnosai 2.4.1) a task cap
+    # or a tenant refused it, neither of which agnostic sets. Since 2.4.0 the engine ends it `failed`
+    # itself; the ledger latches the failure here too, so a poller is never told `pending` about a
+    # crew that will never run.
     if (assigned == 0) {
         agnostic_ledger_latch(entry, AGNOSTIC_CREW_FAILED, AGNOSTIC_CREW_START_MSG, 0);
-        # Release the channel we took above. Nothing will ever publish to it or
-        # close it — `_agnosai_orch_finish` only runs on the thread that failed
-        # to start — so without this the bus retains a sender and a subscriber
-        # per failed submission, and `agnostic_ledger_drain` sweeps a channel
-        # that can never close.
+        # The channel taken above. The engine removes it since 2.4.0, and a second removal is a
+        # no-op; through 2.3.x nothing else did, and the bus kept a sender and a subscriber per
+        # failed submission.
         if (_agnostic_event_bus != 0) { agnosai_event_bus_remove(_agnostic_event_bus, crew_id); }
         agnostic_log_kv_str(SK_ERROR, "crew submission failed to start", 31,
           "crew_id", 7, crew_id);
@@ -690,9 +690,9 @@ fn _agnostic_crew_finished_results_a(a, crew_id: Str): i64 {
 # PENDING is upgraded — a terminal observation, and an UNKNOWN one, always stand as
 # reported. Until agnosai 2.1.5 the registry went from PENDING straight to a terminal
 # state, so this was the only way agnostic said `running`. Since then (agnosai ADR 022)
-# the registry stores RUNNING too, and on one error arm moves RUNNING → PENDING; with
-# the start recorded at the first RUNNING (`agnostic_crew_observed_status`), that edge
-# reads as RUNNING here, so agnostic's own status never goes back to `pending`.
+# the registry stores RUNNING too, and through 2.3.x one error arm moved it back to PENDING;
+# with the start recorded at the first RUNNING (`agnostic_crew_observed_status`), such an
+# edge reads as RUNNING here, so agnostic's own status never goes back to `pending`.
 fn agnostic_crew_live_status(observed, started_ms): i64 {
     if (observed == AGNOSTIC_CREW_PENDING && started_ms != 0) { return AGNOSTIC_CREW_RUNNING; }
     return observed;
@@ -803,6 +803,12 @@ fn _agnostic_crew_keep_finals(crew_id: Str, finals): i64 {
     return kept;
 }
 
+# How long a cancel the engine refused as finished waits for the crew's state to land: up to 100 refreshes
+# 5 ms apart. The engine writes it as the run's last step, so it takes a few, and the bound only keeps a
+# stuck engine from holding a request worker.
+var AGNOSTIC_CANCEL_SETTLE_TRIES = 100;
+var AGNOSTIC_CANCEL_SETTLE_MS = 5;
+
 # Cancel a submitted crew.
 #
 # ⚠ **This is `ORACLE-AUDIT.md` §3.2 and §3.5, and the whole function is the
@@ -843,10 +849,26 @@ fn agnostic_crew_cancel_a(a, crew_id: Str): i64 {
     # ⚠ The engine's convention here is **0 for success**; a non-zero return is
     # the error object it built. This is not a truthy success flag, and reading
     # it as one would invert the branch.
-    if (agnosai_orchestrator_cancel_crew(_agnostic_orchestrator, crew_id) != 0) {
+    var refused = agnosai_orchestrator_cancel_crew(_agnostic_orchestrator, crew_id);
+    if (refused != 0) {
         # The crew may have finished between the refresh and the cancel: say so if it did.
         agnostic_crew_refresh_a(a, entry, crew_id);
         if (agnostic_status_is_terminal(agnostic_ledger_status(entry)) == 1) {
+            return AGNOSTIC_CANCEL_ALREADY_TERMINAL;
+        }
+        # agnosai 2.7.2 also refuses a crew whose run has settled how it ended and whose state is not
+        # written yet, which the refresh cannot see. Only the engine's own kind says it knows no such
+        # crew. Any other refusal is a crew that has finished, so wait, briefly, for the engine to write
+        # it and the refresh to latch it: a 409 has to find the crew terminal. Found on a Raspberry Pi,
+        # where that window is wide enough to land in.
+        if (agnosai_error_kind(refused) != AGNOSAI_ERR_CREW_NOT_FOUND) {
+            var tries = 0;
+            while (tries < AGNOSTIC_CANCEL_SETTLE_TRIES) {
+                if (agnostic_status_is_terminal(agnostic_ledger_status(entry)) == 1) { break; }
+                sleep_ms(AGNOSTIC_CANCEL_SETTLE_MS);
+                agnostic_crew_refresh_a(a, entry, crew_id);
+                tries = tries + 1;
+            }
             return AGNOSTIC_CANCEL_ALREADY_TERMINAL;
         }
         agnostic_log_kv_str(SK_WARN, "cancel refused: engine does not know this crew", 46,

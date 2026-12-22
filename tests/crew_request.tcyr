@@ -16,6 +16,8 @@ include "src/http/response.cyr"
 include "src/http/codec.cyr"
 include "src/engine/reject.cyr"
 include "src/engine/target.cyr"
+include "src/tools/common.cyr"
+include "src/tools/arith.cyr"
 include "src/engine/tools.cyr"
 include "src/engine/agentdef.cyr"
 include "src/engine/request.cyr"
@@ -289,6 +291,22 @@ fn test_priority_and_risk() {
     assert_eq(agnostic_task_req_priority(t), AGNOSAI_PRIORITY_BACKGROUND, "background is 0, not 'unset'");
     assert_neq(agnostic_task_req_priority(t), AGNOSTIC_REQ_UNSET, "and is distinguishable from unset");
     assert_eq(agnostic_task_req_risk(t), AGNOSAI_RISK_HIGH, "risk decoded");
+
+    # ⭐ 0.4.6: `high` is kept, named, and not forwarded. agnosai 2.4.0 holds a high-risk task for a
+    # reviewer, and nothing here can decide, so forwarded it would wait out the gate and fail.
+    assert_eq(agnostic_crew_req_unforwarded_bits(r), AGNOSTIC_UNFORWARDED_RISK_HIGH, "a high risk is named");
+    var unf = agnostic_unforwarded_value_a(a, agnostic_crew_req_unforwarded_bits(r));
+    assert_eq(str_eq_cstr(bayan_json_v_str(bayan_json_v_arr_get(unf, 0)), "risk"), 1, "as `risk` in `unforwarded`");
+    var spec = agnostic_crew_spec_build(r);
+    assert_neq(spec, 0, "the crew builds");
+    assert_eq(agnosai_task_risk(vec_get(agnosai_crew_tasks(spec), 0)), AGNOSAI_RISK_LOW,
+      "⭐ and the engine's task keeps its own default, which no reviewer gates");
+    var mr = _t_decode(a,
+      "{\"name\":\"s\",\"agents\":[{\"key\":\"a\",\"role\":\"t\",\"goal\":\"g\"}],\"tasks\":[{\"description\":\"x\",\"risk\":\"medium\"}]}", #skip-lint
+      &rj);
+    assert_eq(agnostic_crew_req_unforwarded_bits(mr), 0, "a medium risk is not named");
+    assert_eq(agnosai_task_risk(vec_get(agnosai_crew_tasks(agnostic_crew_spec_build(mr)), 0)), AGNOSAI_RISK_MEDIUM,
+      "and is forwarded, which waits for no reviewer here");
 }
 
 fn test_dependency_validation() {
@@ -782,12 +800,12 @@ fn test_a_tool_resolves_or_the_crew_is_refused() {
     store64(&rj, 0);
     var miss = str_builder_new();
     str_builder_add_cstr(miss, head);
-    str_builder_add_cstr(miss, "\"echo\",\"RiskScoringTool\"");
+    str_builder_add_cstr(miss, "\"echo\",\"VisualRegressionTool\"");
     str_builder_add_cstr(miss, tail);
     assert_eq(_t_decode(a, str_cstr(str_builder_build(miss)), &rj), 0,
       "⭐ one name with nothing behind it refuses the crew");
     assert_eq(agnostic_reject_status(load64(&rj)), HTTP_BAD_REQUEST, "with a 400");
-    assert_eq(_t_has(agnostic_reject_message(load64(&rj)), "agents[0]: tool 'RiskScoringTool' has nothing behind it"), 1, "⭐ naming it");  #skip-lint
+    assert_eq(_t_has(agnostic_reject_message(load64(&rj)), "agents[0]: tool 'VisualRegressionTool' has nothing behind it"), 1, "⭐ naming it");  #skip-lint
 
     store64(&rj, 0);
     assert_eq(_t_decode(a, _t_hinted(",\"required_tools\":[\"NoSuchTool\"]"), &rj), 0, "⭐ a required tool likewise");

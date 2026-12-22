@@ -83,6 +83,13 @@ h2 { font-size: 12px; margin: 22px 0 8px; letter-spacing: .14em; color: var(--di
 .tasks summary { color: var(--accent); cursor: pointer; font-size: 12px; }
 .tasks pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 8px; font: 12px/1.45 var(--mono); max-height: 360px; overflow: auto; }
 .tasks .err { color: var(--err); font-size: 12px; margin-top: 3px; }
+.calls { list-style: none; margin: 6px 0 0; padding: 0; }
+.calls > li { border-left: 2px solid var(--line-2); padding: 3px 0 3px 9px; margin-top: 4px; }
+.calls > li.error, .calls > li.refused { border-left-color: rgba(239, 68, 68, .6); }
+.calls .nm { font: 600 12px var(--mono); }
+.calls .muted { font-size: 11.5px; }
+.pill.ok { color: var(--ok); border-color: rgba(34, 197, 94, .45); }
+.pill.error, .pill.refused { color: var(--err); border-color: rgba(239, 68, 68, .45); }
 .feed { list-style: none; margin: 0; padding: 0; font: 12px/1.5 var(--mono); max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 .feed li { padding: 3px 10px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; }
 .feed li:last-child { border-bottom: 0; }
@@ -303,6 +310,39 @@ function oneLine(s, n) {
   return t.length > n ? t.slice(0, n - 1) + '…' : t;
 }
 function taskTitle(description, i) { return oneLine(description, 90) || 'Task ' + (i + 1); }
+
+/** A JSON value as indented text, cut at `n` characters. */
+function fmtJson(v, n) {
+  let t;
+  try { t = typeof v === 'string' ? v : JSON.stringify(v, null, 2); } catch { t = String(v); }
+  t = String(t === undefined ? '' : t);
+  return t.length > n ? t.slice(0, n - 1) + '…' : t;
+}
+
+/**
+ * A result's `tool_calls` (agnostic 0.4.5, ADR 0040) as the view shows them, in the order the model made
+ * them: `ok` when the tool answered, `refused` when it never started (effect `none`), `error` otherwise.
+ * A record that is no object is left out; nothing in one is trusted to be any type.
+ */
+function toolCallsOf(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const c of raw) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) continue;
+    const tool = typeof c.tool === 'string' && c.tool ? c.tool : 'unknown_tool';
+    const effect = typeof c.effect === 'string' ? c.effect : '';
+    const status = c.success === true ? 'ok' : effect === 'none' ? 'refused' : 'error';
+    out.push({
+      id: typeof c.id === 'string' ? c.id : '', tool, status, effect,
+      asked: typeof c.asked_for === 'string' && c.asked_for !== tool ? c.asked_for : '',
+      args: c.arguments === undefined ? '' : fmtJson(c.arguments, 4000),
+      result: status === 'ok' && c.result !== undefined && c.result !== null ? fmtJson(c.result, 8000) : '',
+      error: typeof c.error === 'string' ? c.error : '',
+      flagged: c.flagged === true, heldBack: c.held_back === true,
+    });
+  }
+  return out;
+}
 function fmtTokens(n) {
   if (!Number.isFinite(n)) return '—';
   if (n < 1000) return String(n);
@@ -708,6 +748,10 @@ class CrewDetail {
       // Only a task that declared a shape has one (agnostic 0.4.0): `completed` is the engine's
       // word that the model answered, and this is whether the answer was in that shape.
       if (typeof r.output_valid === 'boolean') t.outputValid = r.output_valid;
+      // What its tools did (0.4.5 on the wire, shown since 0.4.6): a number a tool measured is told
+      // apart from what the model said about it.
+      if (Array.isArray(r.tool_calls)) t.toolCalls = toolCallsOf(r.tool_calls);
+      if (int(r.tool_calls_dropped) !== null) t.toolsDropped = r.tool_calls_dropped;
     }
   }
   /** One engine event, applied to the tasks, as a feed line — or null for one not shown. */
@@ -728,6 +772,14 @@ class CrewDetail {
         const st = typeof d.status === 'string' ? d.status : 'completed';
         if (t && (t.status === 'pending' || t.status === 'running')) t.status = st;
         text = st + ' · ' + (t ? t.title : 'a task');
+        break;
+      }
+      case 'tool_call_started':
+      case 'tool_call_completed': {
+        const t = this.task(tid, '');
+        const tool = typeof d.tool === 'string' && d.tool ? d.tool : 'a tool';
+        const how = ev.type === 'tool_call_started' ? 'calls' : typeof d.status === 'string' ? d.status : 'done';
+        text = 'tool · ' + tool + ' · ' + how + (t ? ' · ' + t.title : '');
         break;
       }
       case 'token': this.tokens++; return null;
@@ -961,6 +1013,7 @@ class CrewsView {
     this.noteFor = '';
     this.confirming = false;      // the cancel button asked "really?"
     this.openOutputs = new Set(); // task ids whose output is unfolded — kept across re-renders
+    this.openCalls = new Set();   // and those whose tool calls are
     this.renderFilters();
     this.$('refresh').addEventListener('click', () => { this.app.list.refresh(); if (this.app.detail) this.app.detail.poll(); });
     this.$('new-crew').addEventListener('click', () => this.app.compose());
@@ -1210,6 +1263,36 @@ class CrewsView {
     form.append(acts);
     box.append(form);
   }
+  /** A task's tool calls, folded: each tool, how it ended, and what it was given and answered. */
+  renderCalls(task) {
+    const calls = task.toolCalls;
+    const det = el('details');
+    det.open = this.openCalls.has(task.task_id);
+    det.addEventListener('toggle', () => { if (det.open) this.openCalls.add(task.task_id); else this.openCalls.delete(task.task_id); });
+    const bad = calls.filter((c) => c.status !== 'ok').length;
+    let head = 'Tool calls · ' + calls.length + (bad ? ' · ' + bad + ' did not answer' : '');
+    if (int(task.toolsDropped) !== null && task.toolsDropped > 0) head += ' · ' + task.toolsDropped + ' past the turn\'s limit';
+    det.append(el('summary', null, head));
+    const list = el('ul', 'calls');
+    for (const c of calls) {
+      const li = el('li', c.status);
+      const top = el('div');
+      top.append(el('span', 'nm', c.tool), document.createTextNode(' '), pill(c.status));
+      list.append(li);
+      li.append(top);
+      const notes = [];
+      if (c.asked) notes.push('asked for ' + c.asked);
+      if (c.effect && c.effect !== 'committed') notes.push('effect ' + c.effect);
+      if (c.flagged) notes.push('flagged by the injection scan');
+      if (c.heldBack) notes.push('held back from the model');
+      if (notes.length) li.append(el('div', 'muted', notes.join(' · ')));
+      if (c.error) li.append(el('div', 'err', c.error));
+      if (c.args) li.append(el('pre', null, c.args));
+      if (c.result) li.append(el('pre', null, c.result));
+    }
+    det.append(list);
+    return det;
+  }
   fillDetail(box) {
     if (this.app.composing) { this.fillComposer(box); return; }
     const d = this.app.detail;
@@ -1328,6 +1411,7 @@ class CrewsView {
           det.append(el('summary', null, 'Output · ' + task.output.length + ' characters'), el('pre', null, task.output));
           main.append(det);
         }
+        if (task.toolCalls && task.toolCalls.length) main.append(this.renderCalls(task));
         tr.append(main);
         const st = el('td');
         // A task still pending when the crew has ended never ran — say that, not "pending".

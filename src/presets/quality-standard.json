@@ -39,7 +39,10 @@
       "backstory": "You are a detail-oriented Junior QA Engineer focused on thorough test execution, regression testing, data generation, and cross-platform testing. You excel at identifying patterns in test failures, creating comprehensive test datasets, and ensuring applications work consistently across web, mobile, and desktop platforms.",
       "focus": "Regression execution, synthetic data generation, test optimization",
       "domain": "quality",
-      "tools": [],
+      "tools": [
+        "TestExecutionOptimizerTool",
+        "FlakyTestDetectionTool"
+      ],
       "complexity": "medium",
       "celery_queue": "junior_qa",
       "redis_prefix": "junior"
@@ -53,7 +56,13 @@
       "focus": "Reporting, data aggregation, traceability, coverage analysis",
       "domain": "quality",
       "tools": [
-        "SecurityAssessmentTool"
+        "DataOrganizationReportingTool",
+        "SecurityAssessmentTool",
+        "TestTraceabilityTool",
+        "DefectPredictionTool",
+        "QualityTrendAnalysisTool",
+        "RiskScoringTool",
+        "ReleaseReadinessTool"
       ],
       "complexity": "medium",
       "celery_queue": "qa_analyst",

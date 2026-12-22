@@ -191,6 +191,8 @@ fn agnostic_crew_status_from_engine(s): i64 {
     if (s == AGNOSAI_CREW_COMPLETED) { return AGNOSTIC_CREW_COMPLETED; }
     if (s == AGNOSAI_CREW_FAILED)    { return AGNOSTIC_CREW_FAILED; }
     if (s == AGNOSAI_CREW_CANCELLED) { return AGNOSTIC_CREW_CANCELLED; }
+    # AGNOSAI_CREW_AWAITING_APPROVAL (2.4.0) is among the rest: no crew of agnostic's waits for a
+    # reviewer, as a task's `risk: high` is not forwarded and medium approval is off.
     return AGNOSTIC_CREW_UNKNOWN;
 }
 
@@ -437,8 +439,8 @@ fn _agnostic_task_result_to_value_a(a, r): i64 {
 
     # The agent the engine gave the task (0.1.15): its key, under the name the plan's
     # `selection.winner` uses (ADR 0016), so a watcher can check the choice against the
-    # outcome. agnosai writes it on a task the model answered (its ADR 022); a placeholder,
-    # failed or cancelled task carries none, and neither does an unassigned one.
+    # outcome. agnosai writes it on a task the model answered (its ADR 022), and since 2.8.5 on
+    # a placeholder, failed, cancelled or over-budget one too; an unassigned task carries none.
     if (meta != 0) {
         var agv = map_get(meta, _AGNOSTIC_MK_AGENT);
         if (bayan_json_v_is_str(agv) == 1) {

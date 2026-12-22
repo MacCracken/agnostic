@@ -12,15 +12,11 @@
 # successfully and a crew that was never submitted are the same 404, and the client cannot tell
 # "your results expired" from "you typo'd the id".
 #
-# **2. One engine failure never reaches a terminal state.** When
-# `agnosai_crew_runner_run` returns 0 — a cyclic DAG, or a DAG whose dependency
-# names a task the spec does not hold — `_agnosai_orch_finish_err` stores no
-# outcome. Since agnosai 2.1.5 (its ADR 022) the registry says RUNNING while the
-# runner works and that arm puts **PENDING** back, so the crew moves RUNNING →
-# PENDING and stays there. On the blocking path the caller sees the 0 and reports
-# a 500. On the *submit* path `_agnosai_orch_submit_thread` discards the return
-# value, so the registry says `pending` for a crew that has definitively failed —
-# forever. Agnostic closes that at the front door: a submission's dependencies are
+# **2. One engine failure never reached a terminal state, through agnosai 2.3.x.** When
+# `agnosai_crew_runner_run` returned 0 — a cyclic DAG, or a DAG whose dependency
+# names a task the spec does not hold — no outcome was stored and the registry went
+# RUNNING → PENDING, so the crew said `pending` forever. Since agnosai 2.4.0 that
+# arm ends the crew `failed` (`invalid_dag`). Agnostic closed it at the front door too: a submission's dependencies are
 # range-checked task indices and a cyclic graph is refused (see
 # `agnostic_crew_req_has_cycle_a`), and the ledger is the belt to that pair of braces.
 # ⚠ Through agnosai 2.1.5 a THIRD way in got past both: a DAG with a failed branch
@@ -760,8 +756,8 @@ fn agnostic_ledger_started_ms(e): i64 {
 # publishes `crew_started` — so a poll can see RUNNING before the event is collected.
 # Stamping here keeps `running` and `started_at` together on every answer, and it is
 # what makes agnostic's status one-way: once a start is recorded,
-# `agnostic_crew_live_status` reads an engine PENDING as RUNNING, so the registry's
-# RUNNING → PENDING edge (ADR 022's error arm) never reaches the wire.
+# `agnostic_crew_live_status` reads an engine PENDING as RUNNING, so a registry that goes
+# RUNNING → PENDING never reaches the wire (agnosai ADR 022's error arm did, through 2.3.x).
 #
 # ⚠ Never after the crew finished: a crew cancelled before its thread ran still publishes
 # `crew_started` once it does, and a start stamped then would land after `finished_at` — a

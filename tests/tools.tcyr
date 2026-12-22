@@ -20,6 +20,7 @@ fn _t_registry() {
     agnosai_register_basic_builtins(r);
     agnosai_register_load_testing_builtin(r);
     agnosai_register_security_audit_builtin(r);
+    agnostic_qa_register_arith(r);
     return r;
 }
 
@@ -73,7 +74,9 @@ fn test_the_engine_name() {
     assert_eq(str_eq_cstr(agnostic_qa_engine_name(str_from("load_testing")), "load_testing"), 1,
       "the engine's own name is itself");
     assert_eq(str_eq_cstr(agnostic_qa_engine_name(str_from("echo")), "echo"), 1, "as is a tool only the engine has");
-    assert_eq(agnostic_qa_engine_name(str_from("RiskScoringTool")), 0,
+    assert_eq(str_eq_cstr(agnostic_qa_engine_name(str_from("RiskScoringTool")), "risk_scoring"), 1,
+      "one of agnostic's own takes its own (0.4.6)");
+    assert_eq(agnostic_qa_engine_name(str_from("VisualRegressionTool")), 0,
       "⭐ a ledger name with nothing behind it is nothing");
     assert_eq(agnostic_qa_engine_name(str_from("no_such_tool")), 0, "as is an invented one");
     assert_eq(agnostic_qa_engine_name(str_from("loadtesting")), 0, "⭐ and no case transform finds one");
@@ -143,8 +146,10 @@ fn test_alias_table() {
     # them. A case transform would map every name to something plausible and
     # most of them to nothing that exists — which is indistinguishable from
     # success until call time.
-    assert_eq(agnostic_qa_backend_name(str_from("RiskScoringTool")), 0,
+    assert_eq(agnostic_qa_backend_name(str_from("EdgeCaseAnalysisTool")), 0,
       "a name with no implementation has NO backend, rather than a guessed one");
+    assert_eq(str_eq_cstr(agnostic_qa_backend_name(str_from("DefectPredictionTool")), "defect_risk"), 1,
+      "⭐ and a name is mapped to what does the job, not to its own case transform (0.4.6)");
     assert_eq(agnostic_qa_backend_name(str_from("ComprehensiveSecurityAssessmentTool")), 0,
       "and 'comprehensive' is NOT aliased to the plain security audit — a stronger claim than the backend makes");
     assert_eq(agnostic_qa_backend_name(0), 0, "a null name resolves to nothing");
@@ -167,8 +172,11 @@ fn test_resolution_against_a_real_registry() {
     assert_eq(agnostic_qa_tool_is_resolvable(r, str_from("SecurityAssessmentTool")), 1,
       "SecurityAssessmentTool resolves too");
 
+    assert_eq(str_eq_cstr(agnosai_tool_name(agnostic_qa_tool_resolve(r, str_from("RiskScoringTool"))), "risk_scoring"),
+      1, "so does one of agnostic's own (0.4.6)");
+
     # ⭐ A MISS IS 0. Not a substitute, not the nearest match.
-    assert_eq(agnostic_qa_tool_resolve(r, str_from("RiskScoringTool")), 0,
+    assert_eq(agnostic_qa_tool_resolve(r, str_from("VisualRegressionTool")), 0,
       "an unimplemented tool resolves to NOTHING");
     assert_eq(agnostic_qa_tool_resolve(r, str_from("NoSuchTool")), 0,
       "and so does a name no preset even uses");
@@ -196,11 +204,11 @@ fn test_the_gate_counts_the_gap() {
       "every name of the ledger is either resolved or counted as missing — there is no third state");
 
     # ⚠ **This is the M6 progress number, and it is pinned so it can only move
-    # deliberately.** 2 of 38 today. M6 is finished when `unresolved` is 0. If
+    # deliberately.** 10 of 38 at 0.4.6, M6's first batch. M6 is finished when `unresolved` is 0. If
     # this assertion fails because the number went DOWN, update it — that is the
     # milestone advancing. If it went UP, a preset gained a name nothing backs.
-    assert_eq(resolved, 2, "2 of the 38 resolve today");
-    assert_eq(unresolved, 36, "36 do not");
+    assert_eq(resolved, 10, "10 of the 38 resolve today");
+    assert_eq(unresolved, 28, "28 do not");
 
     # The gap is enumerable by name, in a stable order, so a diff means something.
     var first = agnostic_qa_unresolved_at(r, 0);
@@ -241,7 +249,7 @@ fn test_the_two_that_exist_nowhere() {
 fn _t_call(task, crew_id, name, out): i64 {
     var loop = alloc(AGN_TL_SIZE);
     store64(loop + AGN_TL_CREW_ID, crew_id);
-    var st = alloc(128);
+    var st = alloc(AGN_TT_SIZE);
     store64(st + AGN_TT_LOOP, loop);
     store64(st + AGN_TT_TASK, task);
     var c = alloc(AGN_TC_SIZE);

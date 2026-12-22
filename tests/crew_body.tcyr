@@ -731,9 +731,9 @@ fn test_tools_route() {
     var tools = bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_TOOLS);
     assert_eq(bayan_json_v_arr_len(tools), 38, "the 38 names of the ledger");
     assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_TOTAL)), 38, "and says how many");
-    assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_RESOLVED)), 2,
+    assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_RESOLVED)), 10,
       "⭐ the gate's number, on the wire");
-    assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_UNRESOLVED)), 36,
+    assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_UNRESOLVED)), 28,
       "and the one M6 takes to 0");
     assert_eq(bayan_json_v_bool(bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_CALL_TOOLS)), 1,
       "⭐ and a crew calls the ones that resolve, which every answer says");
@@ -754,14 +754,18 @@ fn test_tools_route() {
             assert_eq(str_eq_cstr(bayan_json_v_str(be), "load_testing"), 1, "to the engine's load_testing");
         }
         if (str_eq_cstr(agnostic_req_str(o, AGNOSTIC_JK_NAME), "RiskScoringTool") == 1) {
-            assert_eq(ok, 0, "RiskScoringTool does not");
+            assert_eq(ok, 1, "RiskScoringTool resolves, since 0.4.6");
+            assert_eq(str_eq_cstr(bayan_json_v_str(be), "risk_scoring"), 1, "to agnostic's own risk_scoring");
+        }
+        if (str_eq_cstr(agnostic_req_str(o, AGNOSTIC_JK_NAME), "VisualRegressionTool") == 1) {
+            assert_eq(ok, 0, "VisualRegressionTool does not");
             assert_eq(be, 0, "and has no backend, rather than a guessed one");
         }
         i = i + 1;
     }
     assert_eq(load, 1, "LoadTestingTool is listed");
-    assert_eq(ticked, 2, "the ticks add up to the count");
-    assert_eq(backed, 2, "and only a resolved name names a backend");
+    assert_eq(ticked, 10, "the ticks add up to the count");
+    assert_eq(backed, 10, "and only a resolved name names a backend");
 
     var engine = bayan_json_v_obj_get_by_str(b, AGNOSTIC_JK_ENGINE_TOOLS);
     assert_gt(bayan_json_v_arr_len(engine), 2, "the engine's own tools are listed apart");

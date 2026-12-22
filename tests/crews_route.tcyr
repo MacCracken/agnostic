@@ -336,6 +336,25 @@ fn test_cancel_a_live_crew_stops_it() {
     var was = agnostic_ledger_status(e);
     agnostic_crew_cancel(id);
     assert_eq(agnostic_ledger_status(e), was, "a second cancel changes nothing");
+
+    # ⭐ 0.4.6: agnosai 2.7.2 refuses a cancel once a run has settled how it ended and before its state is
+    # written. A cancel that answers "already finished" there has to find the crew terminal, so it waits for
+    # the state. Many crews, each cancelled as it ends, so some land in the window; a Pi's did.
+    var n = 0;
+    var bad = 0;
+    var answered = 0;
+    while (n < 200) {
+        var r2 = agnostic_route_dispatch_a(a, AGNOSTIC_METHOD_POST, str_from("/api/v1/crews"),
+          str_from(_T_BODY), 1048576, 0);
+        var id2 = agnostic_req_str(agnostic_response_body(r2), AGNOSTIC_JK_CREW_ID);
+        var rc2 = agnostic_crew_cancel(id2);
+        if (rc2 == AGNOSTIC_CANCEL_OK || rc2 == AGNOSTIC_CANCEL_ALREADY_TERMINAL) { answered = answered + 1; }
+        if (agnostic_status_is_terminal(agnostic_ledger_status(agnostic_ledger_entry(id2))) != 1) { bad = bad + 1; }
+        reset_via(a);
+        n = n + 1;
+    }
+    assert_eq(answered, 200, "every cancel either cancels or reports the crew finished");
+    assert_eq(bad, 0, "⭐ and whichever it says, the crew is terminal when it says it");
 }
 
 fn test_events_route() {
@@ -1118,9 +1137,12 @@ fn test_plan_explains_selection() {
         bayan_json_v_float(bayan_json_v_obj_get_by_cstr(s0, "personality"))));
     assert_eq(total, bayan_json_v_float(bayan_json_v_obj_get_by_cstr(c0, "total")),
       "sum of weight x score, in the listed order, is the winner's total exactly");
+    # agnosai 2.7.0 measures personality (its ADR 043): 0.5 for an agent with none, as these have.
     var um = bayan_json_v_obj_get_by_cstr(scorer, "unmeasured");
-    assert_eq(str_eq_cstr(bayan_json_v_str(bayan_json_v_arr_get(um, 0)), "personality"), 1,
-      "and it says personality is not measured yet");
+    assert_eq(bayan_json_v_is_arr(um), 1, "the scorer says what it cannot measure");
+    assert_eq(bayan_json_v_arr_len(um), 0, "⭐ and since agnosai 2.7.0 that is nothing");
+    assert_eq(bayan_json_v_float(bayan_json_v_obj_get_by_cstr(s0, "personality")),
+      f64_div(f64_from(1), f64_from(2)), "an agent with no personality fits any task by half");
 
     # One task only: that task is explained, over the whole roster; the other is not.
     var one = agnostic_response_body(agnostic_route_dispatch_a(a, AGNOSTIC_METHOD_GET,

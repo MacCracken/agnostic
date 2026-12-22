@@ -93,6 +93,17 @@ fn agnostic_qa_tools_init(): i64 {
     _agnostic_qa_alias_add("LoadTestingTool", "load_testing");
     _agnostic_qa_alias_add("SecurityAssessmentTool", "security_audit");
 
+    # M6's first batch (0.4.6, ADR 0041): agnostic's own, `src/tools/arith.cyr`. Each computes from what
+    # its call gives it; `defect_risk` is named for what it does, as the former name claimed a model.
+    _agnostic_qa_alias_add("RiskScoringTool", "risk_scoring");
+    _agnostic_qa_alias_add("ReleaseReadinessTool", "release_readiness");
+    _agnostic_qa_alias_add("DefectPredictionTool", "defect_risk");
+    _agnostic_qa_alias_add("QualityTrendAnalysisTool", "quality_trend");
+    _agnostic_qa_alias_add("TestTraceabilityTool", "test_traceability");
+    _agnostic_qa_alias_add("FlakyTestDetectionTool", "flaky_tests");
+    _agnostic_qa_alias_add("TestExecutionOptimizerTool", "test_order");
+    _agnostic_qa_alias_add("DataOrganizationReportingTool", "results_summary");
+
     return agnostic_qa_alias_count();
 }
 
@@ -125,6 +136,7 @@ fn agnostic_qa_catalog_init(): i64 {
     agnosai_register_basic_builtins(r);
     agnosai_register_load_testing_builtin(r);
     agnosai_register_security_audit_builtin(r);
+    agnostic_qa_register_arith(r);
     agnosai_tool_registry_set_gate(r, agnosai_tool_gate_new(0, &_agnostic_tool_gate_url, 0));
     _agnostic_qa_engine_tools = agnosai_tool_registry_list_a(default_alloc(), r);
     _agnostic_qa_registry = r;
@@ -243,10 +255,10 @@ fn agnostic_qa_unresolved_at(registry, idx): i64 {
 # with a backend, or a tool the registry holds by that name. Never a case transform (ADR 0040).
 fn agnostic_qa_engine_name(name: Str): i64 {
     if (_agnostic_qa_registry == 0 || name == 0) { return 0; }
-    var backend = agnostic_qa_backend_name(name);
-    if (backend != 0) { name = backend; }
-    if (agnosai_tool_registry_has(_agnostic_qa_registry, name) == 0) { return 0; }
-    return name;
+    var engine = agnostic_qa_backend_name(name);
+    if (engine == 0) { engine = name; }
+    if (agnosai_tool_registry_has(_agnostic_qa_registry, engine) == 0) { return 0; }
+    return engine;
 }
 
 # Whether the two hosts are one, without regard to case.

@@ -29,7 +29,10 @@
       "focus": "Security findings aggregation, risk scoring, remediation reporting",
       "domain": "quality",
       "tools": [
-        "SecurityAssessmentTool"
+        "DataOrganizationReportingTool",
+        "SecurityAssessmentTool",
+        "RiskScoringTool",
+        "ReleaseReadinessTool"
       ],
       "complexity": "medium",
       "celery_queue": "qa_analyst",

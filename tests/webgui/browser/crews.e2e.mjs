@@ -41,6 +41,11 @@ const crew = await fetch(BASE + '/api/v1/crews', { method: 'POST', headers: auth
           { description: 'compare with the other one', target: { url: 'https://other.example/' } }] }) });
 console.log('submitted:', crew.status);
 const crewId = (await crew.json()).crew_id;
+// One of agnostic's own tools, called through the loop (0.4.6): the gateway asks for risk_scoring.
+const tooled = await fetch(BASE + '/api/v1/crews', { method: 'POST', headers: auth, body: JSON.stringify({
+  name: 'tooled crew', agents: [{ key: 'scorer', role: 'scorer', goal: 'score the risks', tools: ['RiskScoringTool'] }],
+  tasks: [{ description: 'use-tool risk_scoring none' }] }) });
+console.log('submitted tooled:', tooled.status);
 
 await waitUrl(`http://127.0.0.1:${DEBUG}/json/version`);
 const version = await (await fetch(`http://127.0.0.1:${DEBUG}/json/version`)).json();
@@ -100,6 +105,18 @@ const plan = await (await fetch(BASE + '/api/v1/crews/' + crewId + '/plan', { he
 ok(plan.agents[0].key === 'reviewer' && plan.agents[0].name === 'Reviewer', 'the agent is the stored definition it named');
 ok((await inFrame(`[...document.querySelectorAll('.fact a')].length`)) === 0, '⭐ a target is text, never a link');
 await shot('crews-target.png');
+
+// A task's tool calls (0.4.6): folded under the task, each with how it ended and what it answered.
+await inFrame(`[...document.querySelectorAll('button.row')].find(b=>b.textContent.includes('tooled crew')).click()`);
+await sleep(1500);
+ok((await inFrame(`document.body.innerText`)).includes('Tool calls · 1'), '⭐ a task says how many tools it called');
+await inFrame(`[...document.querySelectorAll('summary')].find((x) => x.textContent.startsWith('Tool calls')).click()`);
+await sleep(300);
+const calls = await inFrame(`document.querySelector('.calls').innerText`);
+ok(calls.includes('risk_scoring') && /ok/i.test(calls), '⭐ which tool, and that it answered');
+ok(calls.includes('"score": 0.725'), '⭐ and what it answered, as the tool computed it');
+ok(calls.includes('"weights"'), 'with what it was given');
+await shot('crews-tool-calls.png');
 
 // The composer (0.4.3): a crew said by who it needs, on the same gateway.
 const click = (label) => inFrame(`(() => { const b = [...document.querySelectorAll('button')].find((x) => !x.hidden && x.textContent.trim() === ${JSON.stringify(label)}); if (!b) return false; b.click(); return true; })()`);

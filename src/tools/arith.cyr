@@ -1,0 +1,1718 @@
+# agnostic/tools/arith — M6's first batch: arithmetic on what a call is given (0.4.6, ADR 0041).
+#
+# Eight names of the ledger, each designed for agnostic from its former class's intent, and only that:
+#
+# | Ledger name                   | Engine name          | What it computes                                    |
+# |-------------------------------|----------------------|-----------------------------------------------------|
+# | RiskScoringTool               | risk_scoring         | weighted mean of given ratings, ranked              |
+# | ReleaseReadinessTool          | release_readiness    | given values against given criteria, as a gate      |
+# | DefectPredictionTool          | defect_risk          | components ranked by a weighted heuristic           |
+# | QualityTrendAnalysisTool      | quality_trend        | a least-squares line through each series            |
+# | TestTraceabilityTool          | test_traceability    | requirements to tests to defects, from given links  |
+# | FlakyTestDetectionTool        | flaky_tests          | flaky, failing, regressed, from a run history       |
+# | TestExecutionOptimizerTool    | test_order           | an order that finds a failure soonest on average    |
+# | DataOrganizationReportingTool | results_summary      | results and findings by category and severity       |
+#
+# ⚠ **What the former code did is not what these do.** Its risk scorer derived ratings from words it
+# made up, its readiness check returned 82.5 whatever happened, its trend tool drew random samples
+# when given none, its defect "ML" was thresholds, its traceability matched text by substring, and its
+# flake detector called a test that always fails flaky. None of that is here: each tool takes what it
+# needs from the call, says so in its description, and refuses a call that does not give it.
+#
+# No tool here does I/O or waits on anything, so each is a pure function of its arguments.
+
+# ============================================================================
+# Shared by the batch
+# ============================================================================
+
+# The level a 0-to-1 score reads as, an index into AGNOSTIC_TOOL_PRIORITIES' words: critical from
+# 0.8, high from 0.6, medium from 0.4, low below. Read off the score as answered, to 3 decimals.
+fn _agnostic_tool_level(score: f64): i64 {
+    var r: f64 = _agnostic_round3(score);
+    if (r >= 0.8) { return 0; }
+    if (r >= 0.6) { return 1; }
+    if (r >= 0.4) { return 2; }
+    return 3;
+}
+
+# Descending by the f64 at offset `ctx` of each record.
+fn _agnostic_tool_by_f64_desc(ctx, x, y): i64 {
+    var fx: f64 = load64(x + ctx);
+    var fy: f64 = load64(y + ctx);
+    if (fx > fy) { return 0 - 1; }
+    if (fx < fy) { return 1; }
+    return 0;
+}
+
+# Ascending by the integer at offset `ctx` of each record.
+fn _agnostic_tool_by_int_asc(ctx, x, y): i64 {
+    var ix = load64(x + ctx);
+    var iy = load64(y + ctx);
+    if (ix < iy) { return 0 - 1; }
+    if (ix > iy) { return 1; }
+    return 0;
+}
+
+# Descending by the integer at offset `ctx` of each record.
+fn _agnostic_tool_by_int_desc(ctx, x, y): i64 {
+    return _agnostic_tool_by_int_asc(ctx, y, x);
+}
+
+# Where `s` is among `words`, a space-separated list, or -1.
+fn _agnostic_tool_word_index(words, s: Str): i64 {
+    var at = 0;
+    var idx = 0;
+    var i = 0;
+    var n = strlen(words);
+    while (i <= n) {
+        if (i == n || load8(words + i) == 32) {
+            if (i - at == str_len(s)) {
+                if (memeq(words + at, str_data(s), i - at) == 1) { return idx; }
+            }
+            idx = idx + 1;
+            at = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# `n` words of zero, in `a`.
+fn _agnostic_tool_zeros(a, n): i64 {
+    var p = alloc_via(a, n * 8 + 8);
+    if (p == 0) { return 0; }
+    memset(p, 0, n * 8 + 8);
+    return p;
+}
+
+# The word `idx` of `words` as a text value.
+fn _agnostic_tool_word_v(a, words, idx): i64 {
+    return bayan_json_v_str_new_a(a, _agnostic_tool_word_at(a, words, idx));
+}
+
+# `num` over `den` when `den` is above 0, or 0.
+fn _agnostic_tool_ratio(num: f64, den: f64): f64 {
+    if (den <= 0.0) { return 0.0; }
+    return num / den;
+}
+
+# ============================================================================
+# risk_scoring (RiskScoringTool)
+# ============================================================================
+
+var AGNOSTIC_RISK_DESC = "Scores the risk of each item (a feature, a requirement, a release) as the weighted mean of "
+    + "the ratings the caller gives it, each from 0 (no risk) to 1 (the most), and ranks them, riskiest first. A score "
+    + "reads as critical from 0.8, high from 0.6, medium from 0.4 and low below, and `driver` is the dimension that "
+    + "adds the most to it. It computes from the ratings only and rates nothing itself.";
+
+var _AGNOSTIC_RISK_MAX_ITEMS = 200;
+var _AGNOSTIC_RISK_MAX_DIMS = 16;
+
+enum AgnosticRiskItemOff {
+    _AGNOSTIC_RISK_ID     = 0;
+    _AGNOSTIC_RISK_NAME   = 8;
+    _AGNOSTIC_RISK_SCORE  = 16;
+    _AGNOSTIC_RISK_DRIVER = 24;   # the dimension's index, or -1 when every part is 0
+    _AGNOSTIC_RISK_SIZE   = 32;
+}
+
+fn _agnostic_risk_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "risk_scoring"), str_from_a(a, AGNOSTIC_RISK_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "items"), str_from_a(a,
+        "1 to 200 items, each {\"id\": text, \"name\": text (optional), \"ratings\": {dimension: number from 0 to 1}}. "
+        + "Every item rates the same 1 to 16 dimensions, such as technical, business, schedule."),
+      str_from_a(a, "array"), 1);
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "weights"), str_from_a(a,
+        "Optional: {dimension: weight from 0 to 1000} for every dimension rated. Equal weights when left out."),
+      str_from_a(a, "object"), 0);
+    return s;
+}
+
+# One ranked item, as answered. `dims` is the dimensions' names.
+fn _agnostic_risk_item_a(a, dims, rec): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "id", load64(rec + _AGNOSTIC_RISK_ID));
+    if (load64(rec + _AGNOSTIC_RISK_NAME) != 0) { _agnostic_to_str(a, o, "name", load64(rec + _AGNOSTIC_RISK_NAME)); }
+    var sc: f64 = load64(rec + _AGNOSTIC_RISK_SCORE);
+    _agnostic_to_r3(a, o, "score", sc);
+    _agnostic_to_set(a, o, "level", _agnostic_tool_word_v(a, AGNOSTIC_TOOL_PRIORITIES, _agnostic_tool_level(sc)));
+    var d = load64(rec + _AGNOSTIC_RISK_DRIVER);
+    if (d >= 0) { _agnostic_to_str(a, o, "driver", load64(dims + d * 8)); }
+    return o;
+}
+
+fn _agnostic_risk_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var items = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "items"), "items", 1, _AGNOSTIC_RISK_MAX_ITEMS);
+    if (items == 0) { return _agnostic_tr_refuse(rd); }
+    var n = bayan_json_v_arr_len(items);
+
+    # The dimensions are the first item's, in its order.
+    _agnostic_tr_at(rd, "items", 0);
+    var first = _agnostic_tr_object(rd, bayan_json_v_arr_get(items, 0), 0, 1);
+    var r0 = 0;
+    if (first != 0) { r0 = _agnostic_tr_object(rd, bayan_json_v_obj_get_by_cstr(first, "ratings"), "ratings", 1); }
+    if (r0 == 0) { return _agnostic_tr_refuse(rd); }
+    var nd = bayan_json_v_obj_len(r0);
+    if (nd == 0) { _agnostic_tr_fail(rd, "ratings", "must rate at least one dimension"); }
+    if (nd > _AGNOSTIC_RISK_MAX_DIMS) {
+        _agnostic_tr_fail_n(rd, "ratings", "must rate at most ", _AGNOSTIC_RISK_MAX_DIMS, " dimensions");
+    }
+    if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+    var dims = alloc_via(a, nd * 8);
+    var dix = _agnostic_tool_index_new(a);
+    var w = alloc_via(a, nd * 8);
+    if (dims == 0 || dix == 0 || w == 0) { return _agnostic_tool_exhausted(input); }
+    var one: f64 = 1.0;
+    var j = 0;
+    while (j < nd) {
+        var dk = bayan_json_v_obj_key(r0, j);
+        if (str_len(dk) == 0 || str_len(dk) > 64) {
+            _agnostic_tr_fail(rd, "ratings", "names a dimension that is empty or past 64 bytes");
+            return _agnostic_tr_refuse(rd);
+        }
+        if (_agnostic_tool_index_put(a, dix, dk, j) == 0) {
+            _agnostic_tr_fail_s(rd, "ratings", "names ", dk, " twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        store64(dims + j * 8, dk);
+        store64(w + j * 8, one);
+        j = j + 1;
+    }
+
+    # The weights, equal unless the call gives one for every dimension.
+    _agnostic_tr_at(rd, 0, 0);
+    var wv = _agnostic_tr_param(rd, "weights");
+    if (wv != 0) {
+        var wo = _agnostic_tr_object(rd, wv, "weights", 0);
+        if (wo == 0) { return _agnostic_tr_refuse(rd); }
+        var k = 0;
+        while (k < bayan_json_v_obj_len(wo)) {
+            var wk = bayan_json_v_obj_key(wo, k);
+            var at = _agnostic_tool_index_get(dix, wk);
+            if (at < 0) {
+                _agnostic_tr_fail_s(rd, "weights", "names ", wk, ", which no item rates");
+                return _agnostic_tr_refuse(rd);
+            }
+            var wx: f64 = _agnostic_tr_num_named(rd, bayan_json_v_obj_val(wo, k), "weights", wk, 0.0, 1000.0,
+              " from 0 to 1000");
+            if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+            store64(w + at * 8, wx);
+            k = k + 1;
+        }
+        j = 0;
+        while (j < nd) {
+            if (bayan_json_v_obj_get_by_str(wo, load64(dims + j * 8)) == 0) {
+                _agnostic_tr_fail_s(rd, "weights", "has no weight for ", load64(dims + j * 8), 0);
+                return _agnostic_tr_refuse(rd);
+            }
+            j = j + 1;
+        }
+    }
+    var wsum: f64 = 0.0;
+    j = 0;
+    while (j < nd) {
+        var wj: f64 = load64(w + j * 8);
+        wsum = wsum + wj;
+        j = j + 1;
+    }
+    if (wsum <= 0.0) {
+        _agnostic_tr_fail(rd, "weights", "must not all be 0");
+        return _agnostic_tr_refuse(rd);
+    }
+
+    var recs = alloc_via(a, n * 8);
+    var ids = _agnostic_tool_index_new(a);
+    var lv = _agnostic_tool_zeros(a, 4);
+    if (recs == 0 || ids == 0 || lv == 0) { return _agnostic_tool_exhausted(input); }
+    var total: f64 = 0.0;
+    var top: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        _agnostic_tr_at(rd, "items", i);
+        var it = _agnostic_tr_object(rd, bayan_json_v_arr_get(items, i), 0, 1);
+        if (it == 0) { return _agnostic_tr_refuse(rd); }
+        var id = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(it, "id"), "id", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var name = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(it, "name"), "name", 0, AGNOSTIC_TOOL_NAME_MAX);
+        var rt = _agnostic_tr_object(rd, bayan_json_v_obj_get_by_cstr(it, "ratings"), "ratings", 1);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, ids, id, i) == 0) {
+            _agnostic_tr_fail_s(rd, "id", "", id, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var k2 = 0;
+        while (k2 < bayan_json_v_obj_len(rt)) {
+            var rk = bayan_json_v_obj_key(rt, k2);
+            if (_agnostic_tool_index_get(dix, rk) < 0) {
+                _agnostic_tr_fail_s(rd, "ratings", "rates ", rk, ", which items[0] does not");
+                return _agnostic_tr_refuse(rd);
+            }
+            k2 = k2 + 1;
+        }
+        var sum: f64 = 0.0;
+        var best: f64 = 0.0;
+        var driver = 0 - 1;
+        j = 0;
+        while (j < nd) {
+            var dname = load64(dims + j * 8);
+            var rv = bayan_json_v_obj_get_by_str(rt, dname);
+            if (rv == 0) {
+                _agnostic_tr_fail_s(rd, "ratings", "has no rating for ", dname, 0);
+                return _agnostic_tr_refuse(rd);
+            }
+            var x: f64 = _agnostic_tr_num_named(rd, rv, "ratings", dname, 0.0, 1.0, " from 0 to 1");
+            if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+            var wj2: f64 = load64(w + j * 8);
+            var part: f64 = wj2 * x;
+            sum = sum + part;
+            if (part > best) {
+                best = part;
+                driver = j;
+            }
+            j = j + 1;
+        }
+        var rec = alloc_via(a, _AGNOSTIC_RISK_SIZE);
+        if (rec == 0) { return _agnostic_tool_exhausted(input); }
+        var score: f64 = sum / wsum;
+        store64(rec + _AGNOSTIC_RISK_ID, id);
+        store64(rec + _AGNOSTIC_RISK_NAME, name);
+        store64(rec + _AGNOSTIC_RISK_SCORE, score);
+        store64(rec + _AGNOSTIC_RISK_DRIVER, driver);
+        store64(recs + i * 8, rec);
+        total = total + score;
+        if (score > top) { top = score; }
+        var lvl = _agnostic_tool_level(score);
+        store64(lv + lvl * 8, load64(lv + lvl * 8) + 1);
+        i = i + 1;
+    }
+    _agnostic_tool_sort(a, recs, n, &_agnostic_tool_by_f64_desc, _AGNOSTIC_RISK_SCORE);
+
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_list(a, o, "items", recs, n, &_agnostic_risk_item_a, dims);
+    _agnostic_to_int(a, o, "count", n);
+    var nf: f64 = f64_from(n);
+    _agnostic_to_r3(a, o, "mean", total / nf);
+    _agnostic_to_r3(a, o, "max", top);
+    var levels = _agnostic_to_obj(a);
+    _agnostic_to_int(a, levels, "critical", load64(lv));
+    _agnostic_to_int(a, levels, "high", load64(lv + 8));
+    _agnostic_to_int(a, levels, "medium", load64(lv + 16));
+    _agnostic_to_int(a, levels, "low", load64(lv + 24));
+    _agnostic_to_set(a, o, "levels", levels);
+    var used = _agnostic_to_obj(a);
+    j = 0;
+    while (j < nd) {
+        var wn: f64 = load64(w + j * 8);
+        bayan_json_v_obj_set_a(a, used, load64(dims + j * 8), bayan_json_v_float_new_a(a, _agnostic_round3(wn / wsum)));
+        j = j + 1;
+    }
+    _agnostic_to_set(a, o, "weights", used);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# release_readiness (ReleaseReadinessTool)
+# ============================================================================
+
+var AGNOSTIC_READY_DESC = "Holds a release's measured values against its release criteria. A criterion passes when "
+    + "its value is at least its min and at most its max; a failed blocking criterion blocks the release, and a failed "
+    + "non-blocking one is a warning. The verdict is ready, ready_with_warnings or blocked, with each failure and how "
+    + "far it is short. It judges the values it is given and measures nothing.";
+
+var _AGNOSTIC_READY_MAX = 100;
+
+enum AgnosticReadyOff {
+    _AGNOSTIC_READY_NAME  = 0;
+    _AGNOSTIC_READY_VALUE = 8;    # the bayan values as given, so a number answers as it came
+    _AGNOSTIC_READY_MIN   = 16;
+    _AGNOSTIC_READY_MAX_V = 24;
+    _AGNOSTIC_READY_SHORT = 32;   # how far it is short, an f64
+    _AGNOSTIC_READY_SIZE  = 40;
+}
+
+fn _agnostic_ready_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "release_readiness"), str_from_a(a, AGNOSTIC_READY_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "criteria"), str_from_a(a,
+        "1 to 100 criteria, each {\"name\": text, \"value\": number, \"min\": number, \"max\": number, \"blocking\": "
+        + "boolean}. Each needs a min, a max or both; blocking is true unless false is given."),
+      str_from_a(a, "array"), 1);
+    return s;
+}
+
+# One failed criterion, as answered.
+fn _agnostic_ready_item_a(a, ctx, rec): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "name", load64(rec + _AGNOSTIC_READY_NAME));
+    _agnostic_to_set(a, o, "value", load64(rec + _AGNOSTIC_READY_VALUE));
+    if (load64(rec + _AGNOSTIC_READY_MIN) != 0) { _agnostic_to_set(a, o, "min", load64(rec + _AGNOSTIC_READY_MIN)); }
+    var maxv = load64(rec + _AGNOSTIC_READY_MAX_V);
+    if (maxv != 0) { _agnostic_to_set(a, o, "max", maxv); }
+    var gap: f64 = load64(rec + _AGNOSTIC_READY_SHORT);
+    _agnostic_to_num(a, o, "short_by", _agnostic_sig6(gap));
+    return o;
+}
+
+fn _agnostic_ready_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var crit = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "criteria"), "criteria", 1, _AGNOSTIC_READY_MAX);
+    if (crit == 0) { return _agnostic_tr_refuse(rd); }
+    var n = bayan_json_v_arr_len(crit);
+    var blockers = alloc_via(a, n * 8);
+    var warnings = alloc_via(a, n * 8);
+    var names = _agnostic_tool_index_new(a);
+    if (blockers == 0 || warnings == 0 || names == 0) { return _agnostic_tool_exhausted(input); }
+    var nb = 0;
+    var nw = 0;
+    var big: f64 = 1000000000000000.0;
+    var lo: f64 = 0.0 - big;
+    var i = 0;
+    while (i < n) {
+        _agnostic_tr_at(rd, "criteria", i);
+        var c = _agnostic_tr_object(rd, bayan_json_v_arr_get(crit, i), 0, 1);
+        if (c == 0) { return _agnostic_tr_refuse(rd); }
+        var name = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(c, "name"), "name", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var vv = bayan_json_v_obj_get_by_cstr(c, "value");
+        if (vv == 0) { _agnostic_tr_fail(rd, "value", "is required"); }
+        var x: f64 = _agnostic_tr_num(rd, vv, "value", lo, big, 0.0, " from -1e15 to 1e15");
+        var mnv = bayan_json_v_obj_get_by_cstr(c, "min");
+        var mxv = bayan_json_v_obj_get_by_cstr(c, "max");
+        var mn: f64 = _agnostic_tr_num(rd, mnv, "min", lo, big, 0.0, " from -1e15 to 1e15");
+        var mx: f64 = _agnostic_tr_num(rd, mxv, "max", lo, big, 0.0, " from -1e15 to 1e15");
+        var blocking = _agnostic_tr_bool(rd, bayan_json_v_obj_get_by_cstr(c, "blocking"), "blocking", 1);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (mnv == 0 && mxv == 0) { _agnostic_tr_fail(rd, 0, "needs a min, a max or both"); }
+        if (mnv != 0 && mxv != 0 && mx < mn) { _agnostic_tr_fail(rd, "max", "must not be below min"); }
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, names, name, i) == 0) {
+            _agnostic_tr_fail_s(rd, "name", "", name, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var gap: f64 = 0.0;
+        if (mnv != 0 && x < mn) { gap = mn - x; }
+        if (mxv != 0 && x > mx) { gap = x - mx; }
+        if (gap > 0.0) {
+            var rec = alloc_via(a, _AGNOSTIC_READY_SIZE);
+            if (rec == 0) { return _agnostic_tool_exhausted(input); }
+            store64(rec + _AGNOSTIC_READY_NAME, name);
+            store64(rec + _AGNOSTIC_READY_VALUE, vv);
+            store64(rec + _AGNOSTIC_READY_MIN, mnv);
+            store64(rec + _AGNOSTIC_READY_MAX_V, mxv);
+            store64(rec + _AGNOSTIC_READY_SHORT, gap);
+            if (blocking == 1) {
+                store64(blockers + nb * 8, rec);
+                nb = nb + 1;
+            } else {
+                store64(warnings + nw * 8, rec);
+                nw = nw + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    var o = _agnostic_to_obj(a);
+    var ready = 0;
+    if (nb == 0) { ready = 1; }
+    _agnostic_to_bool(a, o, "ready", ready);
+    if (nb > 0) { _agnostic_to_cstr(a, o, "verdict", "blocked"); }
+    elif (nw > 0) { _agnostic_to_cstr(a, o, "verdict", "ready_with_warnings"); }
+    else { _agnostic_to_cstr(a, o, "verdict", "ready"); }
+    _agnostic_to_int(a, o, "criteria", n);
+    _agnostic_to_int(a, o, "passed", n - nb - nw);
+    _agnostic_to_int(a, o, "failed", nb + nw);
+    var passed: f64 = f64_from(n - nb - nw);
+    var every: f64 = f64_from(n);
+    _agnostic_to_r3(a, o, "pass_rate", passed / every);
+    _agnostic_to_list(a, o, "blockers", blockers, nb, &_agnostic_ready_item_a, 0);
+    _agnostic_to_list(a, o, "warnings", warnings, nw, &_agnostic_ready_item_a, 0);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# defect_risk (DefectPredictionTool)
+# ============================================================================
+
+var AGNOSTIC_DEFECT_DESC = "Ranks components by defect risk from what the caller measured of each: recent changes, "
+    + "complexity, lines, test coverage and past defects. Each factor is scaled to the largest value among the "
+    + "components given, coverage as the share left untested, and the score is their weighted mean, from 0 to 1, "
+    + "with the factor that adds the most as `driver`. A heuristic that compares the components given with each other: "
+    + "not a trained model, and it predicts no number of defects.";
+
+var _AGNOSTIC_DEFECT_MAX = 500;
+
+# The factors, in the order their weights default to 3, 2, 1, 2, 3.
+var _AGNOSTIC_DEFECT_FACTORS = "changes complexity lines coverage defects";
+var _AGNOSTIC_DEFECT_NF = 5;
+var _AGNOSTIC_DEFECT_COVERAGE = 3;
+
+enum AgnosticDefectOff {
+    _AGNOSTIC_DEFECT_NAME   = 0;
+    _AGNOSTIC_DEFECT_SCORE  = 8;
+    _AGNOSTIC_DEFECT_DRIVER = 16;   # the factor's index, or -1 when every part is 0
+    _AGNOSTIC_DEFECT_VALS   = 24;   # five f64s
+    _AGNOSTIC_DEFECT_HAS    = 32;   # which of the five were given, as bits
+    _AGNOSTIC_DEFECT_SIZE   = 40;
+}
+
+fn _agnostic_defect_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "defect_risk"), str_from_a(a, AGNOSTIC_DEFECT_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "components"), str_from_a(a,
+        "1 to 500 components, each {\"name\": text, \"changes\": number, \"complexity\": number, \"lines\": number, "
+        + "\"coverage\": percent from 0 to 100, \"defects\": number}. Give each factor for every component or "
+        + "for none; "
+        + "at least one for all."), str_from_a(a, "array"), 1);
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "weights"), str_from_a(a,
+        "Optional: {factor: weight from 0 to 1000}. Defaults: changes 3, defects 3, complexity 2, coverage 2, "
+        + "lines 1."),
+      str_from_a(a, "object"), 0);
+    return s;
+}
+
+# One ranked component, as answered.
+fn _agnostic_defect_item_a(a, ctx, rec): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "name", load64(rec + _AGNOSTIC_DEFECT_NAME));
+    var sc: f64 = load64(rec + _AGNOSTIC_DEFECT_SCORE);
+    _agnostic_to_r3(a, o, "score", sc);
+    var d = load64(rec + _AGNOSTIC_DEFECT_DRIVER);
+    if (d >= 0) { _agnostic_to_set(a, o, "driver", _agnostic_tool_word_v(a, _AGNOSTIC_DEFECT_FACTORS, d)); }
+    return o;
+}
+
+fn _agnostic_defect_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var comps = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "components"), "components", 1, _AGNOSTIC_DEFECT_MAX);
+    if (comps == 0) { return _agnostic_tr_refuse(rd); }
+    var n = bayan_json_v_arr_len(comps);
+    var nf = _AGNOSTIC_DEFECT_NF;
+    var recs = alloc_via(a, n * 8);
+    var names = _agnostic_tool_index_new(a);
+    var cnt = _agnostic_tool_zeros(a, nf);
+    var top = _agnostic_tool_zeros(a, nf);
+    var w = alloc_via(a, nf * 8);
+    if (recs == 0 || names == 0 || cnt == 0 || top == 0 || w == 0) { return _agnostic_tool_exhausted(input); }
+    var big: f64 = 1000000000000.0;
+    var hundred: f64 = 100.0;
+    var i = 0;
+    while (i < n) {
+        _agnostic_tr_at(rd, "components", i);
+        var c = _agnostic_tr_object(rd, bayan_json_v_arr_get(comps, i), 0, 1);
+        if (c == 0) { return _agnostic_tr_refuse(rd); }
+        var name = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(c, "name"), "name", 1, AGNOSTIC_TOOL_NAME_MAX);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, names, name, i) == 0) {
+            _agnostic_tr_fail_s(rd, "name", "", name, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var rec = alloc_via(a, _AGNOSTIC_DEFECT_SIZE);
+        var vals = _agnostic_tool_zeros(a, nf);
+        if (rec == 0 || vals == 0) { return _agnostic_tool_exhausted(input); }
+        var has = 0;
+        var f = 0;
+        while (f < nf) {
+            var fname = _agnostic_tool_word_at(a, _AGNOSTIC_DEFECT_FACTORS, f);
+            var fv = bayan_json_v_obj_get_by_str(c, fname);
+            if (fv != 0) {
+                var x: f64 = 0.0;
+                if (f == _AGNOSTIC_DEFECT_COVERAGE) {
+                    x = _agnostic_tr_num(rd, fv, str_data(fname), 0.0, hundred, 0.0, " from 0 to 100");
+                } else {
+                    x = _agnostic_tr_num(rd, fv, str_data(fname), 0.0, big, 0.0, " from 0 to 1e12");
+                }
+                if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+                store64(vals + f * 8, x);
+                var t: f64 = load64(top + f * 8);
+                if (x > t) { store64(top + f * 8, x); }
+                store64(cnt + f * 8, load64(cnt + f * 8) + 1);
+                has = has | (1 << f);
+            }
+            f = f + 1;
+        }
+        store64(rec + _AGNOSTIC_DEFECT_NAME, name);
+        store64(rec + _AGNOSTIC_DEFECT_VALS, vals);
+        store64(rec + _AGNOSTIC_DEFECT_HAS, has);
+        store64(recs + i * 8, rec);
+        i = i + 1;
+    }
+
+    # A factor counts when every component gives it. Given by some and not others, the components
+    # cannot be compared on it, and the call is refused.
+    var usable = 0;
+    var f2 = 0;
+    while (f2 < nf) {
+        var k = load64(cnt + f2 * 8);
+        if (k > 0 && k < n) {
+            var miss = 0;
+            while ((miss < n) && ((load64(load64(recs + miss * 8) + _AGNOSTIC_DEFECT_HAS) & (1 << f2)) != 0)) {
+                miss = miss + 1;
+            }
+            _agnostic_tr_at(rd, "components", miss);
+            _agnostic_tr_fail_s(rd, 0, "has no ", _agnostic_tool_word_at(a, _AGNOSTIC_DEFECT_FACTORS, f2),
+              ", which others have: give each factor for every component or for none");
+            return _agnostic_tr_refuse(rd);
+        }
+        if (k == n) { usable = 1; }
+        f2 = f2 + 1;
+    }
+    _agnostic_tr_at(rd, 0, 0);
+    if (usable == 0) {
+        _agnostic_tr_fail(rd, "components",
+          "must give at least one of changes, complexity, lines, coverage, defects for every component");
+        return _agnostic_tr_refuse(rd);
+    }
+
+    # The weights.
+    var three: f64 = 3.0;
+    var two: f64 = 2.0;
+    var onew: f64 = 1.0;
+    store64(w, three);
+    store64(w + 8, two);
+    store64(w + 16, onew);
+    store64(w + 24, two);
+    store64(w + 32, three);
+    var wv = _agnostic_tr_param(rd, "weights");
+    if (wv != 0) {
+        var wo = _agnostic_tr_object(rd, wv, "weights", 0);
+        if (wo == 0) { return _agnostic_tr_refuse(rd); }
+        var q = 0;
+        while (q < bayan_json_v_obj_len(wo)) {
+            var wk = bayan_json_v_obj_key(wo, q);
+            var at = _agnostic_tool_word_index(_AGNOSTIC_DEFECT_FACTORS, wk);
+            if (at < 0) {
+                _agnostic_tr_fail_s(rd, "weights", "names ", wk,
+                  ", which is no factor: the factors are changes, complexity, lines, coverage, defects");
+                return _agnostic_tr_refuse(rd);
+            }
+            var wx: f64 = _agnostic_tr_num_named(rd, bayan_json_v_obj_val(wo, q), "weights", wk, 0.0, 1000.0,
+              " from 0 to 1000");
+            if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+            store64(w + at * 8, wx);
+            q = q + 1;
+        }
+    }
+    var wsum: f64 = 0.0;
+    var f3 = 0;
+    while (f3 < nf) {
+        if (load64(cnt + f3 * 8) == n) {
+            var wf: f64 = load64(w + f3 * 8);
+            wsum = wsum + wf;
+        }
+        f3 = f3 + 1;
+    }
+    if (wsum <= 0.0) {
+        _agnostic_tr_fail(rd, "weights", "must not weigh every factor given at 0");
+        return _agnostic_tr_refuse(rd);
+    }
+
+    # Each component's score, each factor scaled to the largest among them.
+    i = 0;
+    while (i < n) {
+        var r = load64(recs + i * 8);
+        var vs = load64(r + _AGNOSTIC_DEFECT_VALS);
+        var sum: f64 = 0.0;
+        var best: f64 = 0.0;
+        var driver = 0 - 1;
+        var g = 0;
+        while (g < nf) {
+            if (load64(cnt + g * 8) == n) {
+                var v: f64 = load64(vs + g * 8);
+                var s: f64 = 0.0;
+                if (g == _AGNOSTIC_DEFECT_COVERAGE) {
+                    s = 1.0 - v / hundred;
+                } else {
+                    var mx: f64 = load64(top + g * 8);
+                    s = _agnostic_tool_ratio(v, mx);
+                }
+                var wg: f64 = load64(w + g * 8);
+                var part: f64 = wg * s;
+                sum = sum + part;
+                if (part > best) {
+                    best = part;
+                    driver = g;
+                }
+            }
+            g = g + 1;
+        }
+        var score: f64 = sum / wsum;
+        store64(r + _AGNOSTIC_DEFECT_SCORE, score);
+        store64(r + _AGNOSTIC_DEFECT_DRIVER, driver);
+        i = i + 1;
+    }
+    _agnostic_tool_sort(a, recs, n, &_agnostic_tool_by_f64_desc, _AGNOSTIC_DEFECT_SCORE);
+
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_list(a, o, "components", recs, n, &_agnostic_defect_item_a, 0);
+    _agnostic_to_int(a, o, "count", n);
+    var used = _agnostic_to_obj(a);
+    var h = 0;
+    while (h < nf) {
+        if (load64(cnt + h * 8) == n) {
+            var wh: f64 = load64(w + h * 8);
+            bayan_json_v_obj_set_a(a, used, _agnostic_tool_word_at(a, _AGNOSTIC_DEFECT_FACTORS, h),
+              bayan_json_v_float_new_a(a, _agnostic_round3(wh / wsum)));
+        }
+        h = h + 1;
+    }
+    _agnostic_to_set(a, o, "factors", used);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# quality_trend (QualityTrendAnalysisTool)
+# ============================================================================
+
+var AGNOSTIC_TREND_DESC = "Fits a least-squares line to each metric's values, oldest first and evenly spaced, and says "
+    + "whether the metric is improving, declining or flat: `change` is how much the line moves over the span, flat "
+    + "within the tolerance (5% of the mean's size unless given), and `r2` is how well the line fits. Declining "
+    + "metrics come first. `next` is the line one step on: an extrapolation, not a forecast.";
+
+var _AGNOSTIC_TREND_MAX_SERIES = 20;
+var _AGNOSTIC_TREND_MAX_POINTS = 1000;
+var _AGNOSTIC_TREND_DIRS = "declining flat improving";
+
+enum AgnosticTrendOff {
+    _AGNOSTIC_TREND_DIR  = 0;   # an index into _AGNOSTIC_TREND_DIRS, so the worst sorts first
+    _AGNOSTIC_TREND_OBJ  = 8;   # the series as answered
+    _AGNOSTIC_TREND_SIZE = 16;
+}
+
+fn _agnostic_trend_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "quality_trend"), str_from_a(a, AGNOSTIC_TREND_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "series"), str_from_a(a,
+        "1 to 20 series, each {\"metric\": text, \"values\": [3 to 1000 numbers, oldest first], \"higher_is_better\": "
+        + "boolean (true unless false is given), \"tolerance\": number of 0 or more (optional)}."),
+      str_from_a(a, "array"), 1);
+    return s;
+}
+
+# The series' answer for `s` as a record to sort, or 0 when the reader failed.
+fn _agnostic_trend_one_a(rd, s): i64 {
+    var a = _agnostic_tr_a(rd);
+    var metric = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(s, "metric"), "metric", 1, AGNOSTIC_TOOL_NAME_MAX);
+    var vals = _agnostic_tr_list(rd, bayan_json_v_obj_get_by_cstr(s, "values"), "values", 1,
+      _AGNOSTIC_TREND_MAX_POINTS);
+    var hib = _agnostic_tr_bool(rd, bayan_json_v_obj_get_by_cstr(s, "higher_is_better"), "higher_is_better", 1);
+    var tv = bayan_json_v_obj_get_by_cstr(s, "tolerance");
+    var big: f64 = 1000000000000000.0;
+    var tol: f64 = _agnostic_tr_num(rd, tv, "tolerance", 0.0, big, 0.0, " from 0 to 1e15");
+    if (_agnostic_tr_failed(rd) == 1) { return 0; }
+    var n = bayan_json_v_arr_len(vals);
+    if (n < 3) { return _agnostic_tr_fail(rd, "values", "must hold at least 3 numbers"); }
+    var ys = alloc_via(a, n * 8);
+    if (ys == 0) { return _agnostic_tr_fail(rd, "values", "could not be held"); }
+    var lo: f64 = 0.0 - big;
+    var sum: f64 = 0.0;
+    var mn: f64 = 0.0;
+    var mx: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var e = bayan_json_v_arr_get(vals, i);
+        var y: f64 = 0.0;
+        if (_agnostic_tr_is_num(e) == 1) { y = bayan_json_v_float(e); }
+        if (_agnostic_tr_is_num(e) != 1 || y < lo || y > big) {
+            return _agnostic_tr_fail_n(rd, "values", "must be numbers from -1e15 to 1e15; entry ", i, " is not");
+        }
+        store64(ys + i * 8, y);
+        sum = sum + y;
+        if (i == 0 || y < mn) { mn = y; }
+        if (i == 0 || y > mx) { mx = y; }
+        i = i + 1;
+    }
+    var nn: f64 = _agnostic_f(n);
+    var my: f64 = sum / nn;
+    var mxx: f64 = _agnostic_f(n - 1) / 2.0;
+    var sxx: f64 = 0.0;
+    var sxy: f64 = 0.0;
+    var stot: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        var dx: f64 = _agnostic_f(i) - mxx;
+        var yi: f64 = load64(ys + i * 8);
+        var dy: f64 = yi - my;
+        sxx = sxx + dx * dx;
+        sxy = sxy + dx * dy;
+        stot = stot + dy * dy;
+        i = i + 1;
+    }
+    var slope: f64 = sxy / sxx;
+    var icpt: f64 = my - slope * mxx;
+    var sres: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        var yj: f64 = load64(ys + i * 8);
+        var fit: f64 = icpt + slope * _agnostic_f(i);
+        var res: f64 = yj - fit;
+        sres = sres + res * res;
+        i = i + 1;
+    }
+    var change: f64 = slope * _agnostic_f(n - 1);
+    if (tv == 0) {
+        tol = my * 0.05;
+        if (tol < 0.0) { tol = 0.0 - tol; }
+    }
+    var mag: f64 = change;
+    if (mag < 0.0) { mag = 0.0 - mag; }
+    var dir = 1;
+    if (mag > tol) {
+        if (change > 0.0) { dir = 2; } else { dir = 0; }
+        if (hib == 0) { dir = 2 - dir; }
+    }
+
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "metric", metric);
+    _agnostic_to_set(a, o, "direction", _agnostic_tool_word_v(a, _AGNOSTIC_TREND_DIRS, dir));
+    _agnostic_to_int(a, o, "points", n);
+    _agnostic_to_num(a, o, "first", load64(ys));
+    _agnostic_to_num(a, o, "last", load64(ys + (n - 1) * 8));
+    _agnostic_to_num(a, o, "mean", _agnostic_sig6(my));
+    _agnostic_to_num(a, o, "min", mn);
+    _agnostic_to_num(a, o, "max", mx);
+    var var1: f64 = stot / _agnostic_f(n - 1);
+    _agnostic_to_num(a, o, "stdev", _agnostic_sig6(f64_sqrt(var1)));
+    _agnostic_to_num(a, o, "slope", _agnostic_sig6(slope));
+    _agnostic_to_num(a, o, "change", _agnostic_sig6(change));
+    _agnostic_to_num(a, o, "tolerance", _agnostic_sig6(tol));
+    if (stot > 0.0) {
+        _agnostic_to_r3(a, o, "r2", 1.0 - sres / stot);
+    } else {
+        _agnostic_to_set(a, o, "r2", bayan_json_v_null_a(a));
+    }
+    _agnostic_to_num(a, o, "next", _agnostic_sig6(icpt + slope * nn));
+    var rec = alloc_via(a, _AGNOSTIC_TREND_SIZE);
+    if (rec == 0) { return _agnostic_tr_fail(rd, 0, "could not be held"); }
+    store64(rec + _AGNOSTIC_TREND_DIR, dir);
+    store64(rec + _AGNOSTIC_TREND_OBJ, o);
+    return rec;
+}
+
+# A sorted series, as answered.
+fn _agnostic_trend_item_a(a, ctx, rec): i64 {
+    return load64(rec + _AGNOSTIC_TREND_OBJ);
+}
+
+fn _agnostic_trend_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var series = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "series"), "series", 1, _AGNOSTIC_TREND_MAX_SERIES);
+    if (series == 0) { return _agnostic_tr_refuse(rd); }
+    var n = bayan_json_v_arr_len(series);
+    var recs = alloc_via(a, n * 8);
+    var metrics = _agnostic_tool_index_new(a);
+    var dirs = _agnostic_tool_zeros(a, 3);
+    if (recs == 0 || metrics == 0 || dirs == 0) { return _agnostic_tool_exhausted(input); }
+    var i = 0;
+    while (i < n) {
+        _agnostic_tr_at(rd, "series", i);
+        var s = _agnostic_tr_object(rd, bayan_json_v_arr_get(series, i), 0, 1);
+        if (s == 0) { return _agnostic_tr_refuse(rd); }
+        var rec = _agnostic_trend_one_a(rd, s);
+        if (rec == 0) { return _agnostic_tr_refuse(rd); }
+        var metric = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(s, "metric"));
+        if (_agnostic_tool_index_put(a, metrics, metric, i) == 0) {
+            _agnostic_tr_fail_s(rd, "metric", "", metric, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var d = load64(rec + _AGNOSTIC_TREND_DIR);
+        store64(dirs + d * 8, load64(dirs + d * 8) + 1);
+        store64(recs + i * 8, rec);
+        i = i + 1;
+    }
+    _agnostic_tool_sort(a, recs, n, &_agnostic_tool_by_int_asc, _AGNOSTIC_TREND_DIR);
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_list(a, o, "series", recs, n, &_agnostic_trend_item_a, 0);
+    var counts = _agnostic_to_obj(a);
+    _agnostic_to_int(a, counts, "declining", load64(dirs));
+    _agnostic_to_int(a, counts, "flat", load64(dirs + 8));
+    _agnostic_to_int(a, counts, "improving", load64(dirs + 16));
+    _agnostic_to_set(a, o, "directions", counts);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# test_traceability (TestTraceabilityTool)
+# ============================================================================
+
+var AGNOSTIC_TRACE_DESC = "Traces requirements to the tests that cover them, and defects to the tests that would catch "
+    + "them, from the links the caller gives. A requirement is verified when a covering test passed and none failed, "
+    + "failing when one failed, unverified when none has run, and untested when no test covers it. Answers coverage by "
+    + "priority, the gaps most urgent first, links to ids that do not exist, and open defects no test catches.";
+
+var _AGNOSTIC_TRACE_MAX_REQS = 1000;
+var _AGNOSTIC_TRACE_MAX_TESTS = 2000;
+var _AGNOSTIC_TRACE_MAX_DEFECTS = 1000;
+var _AGNOSTIC_TRACE_MAX_LINKS = 64;
+var _AGNOSTIC_TRACE_STATES = "failing untested unverified verified";
+var _AGNOSTIC_TRACE_STATUS = "passed failed skipped not_run";
+
+enum AgnosticTraceReqOff {
+    _AGNOSTIC_TRACE_ID    = 0;
+    _AGNOSTIC_TRACE_PRIO  = 8;
+    _AGNOSTIC_TRACE_TESTS = 16;   # how many tests cover it
+    _AGNOSTIC_TRACE_PASS  = 24;   # 1 when a covering test passed
+    _AGNOSTIC_TRACE_FAIL  = 32;   # 1 when one failed
+    _AGNOSTIC_TRACE_KEY   = 40;   # priority * 4 + state: what a gap sorts by
+    _AGNOSTIC_TRACE_SIZE  = 48;
+}
+
+enum AgnosticTraceLinkOff {
+    _AGNOSTIC_LINK_FROM = 0;
+    _AGNOSTIC_LINK_TO   = 8;
+    _AGNOSTIC_LINK_SIZE = 16;
+}
+
+fn _agnostic_trace_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "test_traceability"), str_from_a(a, AGNOSTIC_TRACE_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "requirements"), str_from_a(a,
+        "1 to 1000 requirements, each {\"id\": text, \"priority\": \"critical\" | \"high\" | \"medium\" | \"low\" "
+        + "(medium unless given)}."), str_from_a(a, "array"), 1);
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "tests"), str_from_a(a,
+        "1 to 2000 tests, each {\"id\": text, \"covers\": [requirement ids, at most 64], \"status\": \"passed\" | "
+        + "\"failed\" | \"skipped\" | \"not_run\" (not_run unless given)}."), str_from_a(a, "array"), 1);
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "defects"), str_from_a(a,
+        "Optional: up to 1000 defects, each {\"id\": text, \"tests\": [ids of tests that would catch it, at most 64], "
+        + "\"open\": boolean (true unless false is given)}."), str_from_a(a, "array"), 0);
+    return s;
+}
+
+# A requirement's state, an index into _AGNOSTIC_TRACE_STATES.
+fn _agnostic_trace_state(r): i64 {
+    if (load64(r + _AGNOSTIC_TRACE_TESTS) == 0) { return 1; }
+    if (load64(r + _AGNOSTIC_TRACE_FAIL) == 1) { return 0; }
+    if (load64(r + _AGNOSTIC_TRACE_PASS) == 1) { return 3; }
+    return 2;
+}
+
+# One gap, as answered.
+fn _agnostic_trace_gap_a(a, ctx, r): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "id", load64(r + _AGNOSTIC_TRACE_ID));
+    var prio = load64(r + _AGNOSTIC_TRACE_PRIO);
+    _agnostic_to_set(a, o, "priority", _agnostic_tool_word_v(a, AGNOSTIC_TOOL_PRIORITIES, prio));
+    _agnostic_to_set(a, o, "state", _agnostic_tool_word_v(a, _AGNOSTIC_TRACE_STATES, _agnostic_trace_state(r)));
+    _agnostic_to_int(a, o, "tests", load64(r + _AGNOSTIC_TRACE_TESTS));
+    return o;
+}
+
+# One link to an id that does not exist, as answered.
+fn _agnostic_trace_link_a(a, ctx, l): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "from", load64(l + _AGNOSTIC_LINK_FROM));
+    _agnostic_to_str(a, o, "to", load64(l + _AGNOSTIC_LINK_TO));
+    return o;
+}
+
+# An id, as answered.
+fn _agnostic_tool_id_a(a, ctx, s): i64 {
+    return bayan_json_v_str_new_a(a, s);
+}
+
+# A dangling link from `from` to `to`, added at the `*n`th of `links`, which holds `cap`.
+fn _agnostic_trace_dangle(a, links, n_at, cap, from: Str, to: Str): i64 {
+    var n = load64(n_at);
+    if (n >= cap) { return 0; }
+    var l = alloc_via(a, _AGNOSTIC_LINK_SIZE);
+    if (l == 0) { return 0; }
+    store64(l + _AGNOSTIC_LINK_FROM, from);
+    store64(l + _AGNOSTIC_LINK_TO, to);
+    store64(links + n * 8, l);
+    store64(n_at, n + 1);
+    return 1;
+}
+
+# The ids of a link list `v` under `key`, at most _AGNOSTIC_TRACE_MAX_LINKS, each a text. 0 when absent.
+fn _agnostic_trace_links(rd, v, key): i64 {
+    if (v == 0) { return 0; }
+    if (bayan_json_v_is_arr(v) != 1) { return _agnostic_tr_fail(rd, key, "must be a list of ids"); }
+    if (bayan_json_v_arr_len(v) > _AGNOSTIC_TRACE_MAX_LINKS) {
+        return _agnostic_tr_fail_n(rd, key, "must hold at most ", _AGNOSTIC_TRACE_MAX_LINKS, " ids");
+    }
+    var i = 0;
+    while (i < bayan_json_v_arr_len(v)) {
+        var e = bayan_json_v_arr_get(v, i);
+        if (bayan_json_v_is_str(e) != 1) { return _agnostic_tr_fail(rd, key, "must be a list of ids"); }
+        var s = bayan_json_v_str(e);
+        if (str_len(s) == 0 || str_len(s) > AGNOSTIC_TOOL_NAME_MAX) {
+            return _agnostic_tr_fail_n(rd, key, "must hold ids of 1 to ", AGNOSTIC_TOOL_NAME_MAX, " bytes");
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn _agnostic_trace_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var reqs = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "requirements"), "requirements", 1,
+      _AGNOSTIC_TRACE_MAX_REQS);
+    var tests = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "tests"), "tests", 1, _AGNOSTIC_TRACE_MAX_TESTS);
+    var defects = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "defects"), "defects", 0, _AGNOSTIC_TRACE_MAX_DEFECTS);
+    if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+    var nr = bayan_json_v_arr_len(reqs);
+    var nt = bayan_json_v_arr_len(tests);
+    var nd = bayan_json_v_arr_len(defects);
+    var recs = alloc_via(a, nr * 8);
+    var rix = _agnostic_tool_index_new(a);
+    var tix = _agnostic_tool_index_new(a);
+    var dix = _agnostic_tool_index_new(a);
+    var cap = AGNOSTIC_TOOL_SHOWN + 1;
+    var links = alloc_via(a, cap * 8);
+    var nlinks = 0;
+    var dangling = 0;
+    var unlinked = alloc_via(a, nt * 8 + 8);
+    var nun = 0;
+    if (recs == 0 || rix == 0 || tix == 0 || dix == 0 || links == 0 || unlinked == 0) {
+        return _agnostic_tool_exhausted(input);
+    }
+    var i = 0;
+    while (i < nr) {
+        _agnostic_tr_at(rd, "requirements", i);
+        var r = _agnostic_tr_object(rd, bayan_json_v_arr_get(reqs, i), 0, 1);
+        if (r == 0) { return _agnostic_tr_refuse(rd); }
+        var id = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(r, "id"), "id", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var prio = _agnostic_tr_word(rd, bayan_json_v_obj_get_by_cstr(r, "priority"), "priority",
+          AGNOSTIC_TOOL_PRIORITIES, 2);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, rix, id, i) == 0) {
+            _agnostic_tr_fail_s(rd, "id", "", id, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var rec = alloc_via(a, _AGNOSTIC_TRACE_SIZE);
+        if (rec == 0) { return _agnostic_tool_exhausted(input); }
+        memset(rec, 0, _AGNOSTIC_TRACE_SIZE);
+        store64(rec + _AGNOSTIC_TRACE_ID, id);
+        store64(rec + _AGNOSTIC_TRACE_PRIO, prio);
+        store64(recs + i * 8, rec);
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < nt) {
+        _agnostic_tr_at(rd, "tests", j);
+        var t = _agnostic_tr_object(rd, bayan_json_v_arr_get(tests, j), 0, 1);
+        if (t == 0) { return _agnostic_tr_refuse(rd); }
+        var tid = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(t, "id"), "id", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var covers = _agnostic_trace_links(rd, bayan_json_v_obj_get_by_cstr(t, "covers"), "covers");
+        var status = _agnostic_tr_word(rd, bayan_json_v_obj_get_by_cstr(t, "status"), "status",
+          _AGNOSTIC_TRACE_STATUS, 3);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, tix, tid, j) == 0) {
+            _agnostic_tr_fail_s(rd, "id", "", tid, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var linked = 0;
+        var k = 0;
+        while (k < bayan_json_v_arr_len(covers)) {
+            var rid = bayan_json_v_str(bayan_json_v_arr_get(covers, k));
+            var at = _agnostic_tool_index_get(rix, rid);
+            if (at < 0) {
+                dangling = dangling + 1;
+                _agnostic_trace_dangle(a, links, &nlinks, cap, tid, rid);
+            } else {
+                var rq = load64(recs + at * 8);
+                store64(rq + _AGNOSTIC_TRACE_TESTS, load64(rq + _AGNOSTIC_TRACE_TESTS) + 1);
+                if (status == 0) { store64(rq + _AGNOSTIC_TRACE_PASS, 1); }
+                if (status == 1) { store64(rq + _AGNOSTIC_TRACE_FAIL, 1); }
+                linked = 1;
+            }
+            k = k + 1;
+        }
+        if (linked == 0) {
+            store64(unlinked + nun * 8, tid);
+            nun = nun + 1;
+        }
+        j = j + 1;
+    }
+    var nopen = 0;
+    var bare = alloc_via(a, nd * 8 + 8);
+    var nbare = 0;
+    if (bare == 0) { return _agnostic_tool_exhausted(input); }
+    var d = 0;
+    while (d < nd) {
+        _agnostic_tr_at(rd, "defects", d);
+        var df = _agnostic_tr_object(rd, bayan_json_v_arr_get(defects, d), 0, 1);
+        if (df == 0) { return _agnostic_tr_refuse(rd); }
+        var did = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(df, "id"), "id", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var dt = _agnostic_trace_links(rd, bayan_json_v_obj_get_by_cstr(df, "tests"), "tests");
+        var is_open = _agnostic_tr_bool(rd, bayan_json_v_obj_get_by_cstr(df, "open"), "open", 1);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, dix, did, d) == 0) {
+            _agnostic_tr_fail_s(rd, "id", "", did, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        var caught = 0;
+        var m = 0;
+        while (m < bayan_json_v_arr_len(dt)) {
+            var tref = bayan_json_v_str(bayan_json_v_arr_get(dt, m));
+            if (_agnostic_tool_index_get(tix, tref) < 0) {
+                dangling = dangling + 1;
+                _agnostic_trace_dangle(a, links, &nlinks, cap, did, tref);
+            } else {
+                caught = 1;
+            }
+            m = m + 1;
+        }
+        if (is_open == 1) {
+            nopen = nopen + 1;
+            if (caught == 0) {
+                store64(bare + nbare * 8, did);
+                nbare = nbare + 1;
+            }
+        }
+        d = d + 1;
+    }
+
+    # The answer.
+    var st = _agnostic_tool_zeros(a, 4);
+    var pt = _agnostic_tool_zeros(a, 16);
+    var gaps = alloc_via(a, nr * 8 + 8);
+    if (st == 0 || pt == 0 || gaps == 0) { return _agnostic_tool_exhausted(input); }
+    var ng = 0;
+    var covered = 0;
+    i = 0;
+    while (i < nr) {
+        var q = load64(recs + i * 8);
+        var s = _agnostic_trace_state(q);
+        var p = load64(q + _AGNOSTIC_TRACE_PRIO);
+        store64(st + s * 8, load64(st + s * 8) + 1);
+        store64(pt + (p * 4) * 8, load64(pt + (p * 4) * 8) + 1);
+        if (s != 1) {
+            covered = covered + 1;
+            store64(pt + (p * 4 + 1) * 8, load64(pt + (p * 4 + 1) * 8) + 1);
+        }
+        if (s == 3) { store64(pt + (p * 4 + 2) * 8, load64(pt + (p * 4 + 2) * 8) + 1); }
+        if (s == 0) { store64(pt + (p * 4 + 3) * 8, load64(pt + (p * 4 + 3) * 8) + 1); }
+        if (s != 3) {
+            store64(q + _AGNOSTIC_TRACE_KEY, p * 4 + s);
+            store64(gaps + ng * 8, q);
+            ng = ng + 1;
+        }
+        i = i + 1;
+    }
+    _agnostic_tool_sort(a, gaps, ng, &_agnostic_tool_by_int_asc, _AGNOSTIC_TRACE_KEY);
+
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_int(a, o, "requirements", nr);
+    _agnostic_to_int(a, o, "covered", covered);
+    var cf: f64 = f64_from(covered);
+    var rf: f64 = f64_from(nr);
+    _agnostic_to_r3(a, o, "coverage", cf / rf);
+    var states = _agnostic_to_obj(a);
+    _agnostic_to_int(a, states, "verified", load64(st + 24));
+    _agnostic_to_int(a, states, "failing", load64(st));
+    _agnostic_to_int(a, states, "unverified", load64(st + 16));
+    _agnostic_to_int(a, states, "untested", load64(st + 8));
+    _agnostic_to_set(a, o, "states", states);
+    var byp = _agnostic_to_obj(a);
+    var p2 = 0;
+    while (p2 < 4) {
+        var po = _agnostic_to_obj(a);
+        _agnostic_to_int(a, po, "total", load64(pt + (p2 * 4) * 8));
+        _agnostic_to_int(a, po, "covered", load64(pt + (p2 * 4 + 1) * 8));
+        _agnostic_to_int(a, po, "verified", load64(pt + (p2 * 4 + 2) * 8));
+        _agnostic_to_int(a, po, "failing", load64(pt + (p2 * 4 + 3) * 8));
+        bayan_json_v_obj_set_a(a, byp, _agnostic_tool_word_at(a, AGNOSTIC_TOOL_PRIORITIES, p2), po);
+        p2 = p2 + 1;
+    }
+    _agnostic_to_set(a, o, "by_priority", byp);
+    _agnostic_to_list(a, o, "gaps", gaps, ng, &_agnostic_trace_gap_a, 0);
+    _agnostic_to_int(a, o, "tests", nt);
+    _agnostic_to_list(a, o, "tests_covering_nothing", unlinked, nun, &_agnostic_tool_id_a, 0);
+    _agnostic_to_int(a, o, "unknown_link_count", dangling);
+    _agnostic_to_list(a, o, "unknown_links", links, nlinks, &_agnostic_trace_link_a, 0);
+    var dob = _agnostic_to_obj(a);
+    _agnostic_to_int(a, dob, "total", nd);
+    _agnostic_to_int(a, dob, "open", nopen);
+    _agnostic_to_int(a, dob, "open_without_test", nbare);
+    _agnostic_to_set(a, o, "defects", dob);
+    _agnostic_to_list(a, o, "open_defects_without_test", bare, nbare, &_agnostic_tool_id_a, 0);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# flaky_tests (FlakyTestDetectionTool)
+# ============================================================================
+
+var AGNOSTIC_FLAKY_DESC = "Finds flaky tests in a history of runs,"
+    + " oldest first. A test is flaky when it passed and failed "
+    + "on one revision, or when its outcome flipped more than once; failing when it failed every run; regressed or "
+    + "recovered when it flipped once, to fail or to pass; and stable when it always passed. A test that always fails "
+    + "is not flaky. Give each run's revision when it is known: a pass and a fail on one revision is proof.";
+
+var _AGNOSTIC_FLAKY_MAX_RUNS = 10000;
+var _AGNOSTIC_FLAKY_MAX_TESTS = 2000;
+var _AGNOSTIC_FLAKY_OUTCOMES = "pass fail skip";
+var _AGNOSTIC_FLAKY_CLASSES = "flaky failing regressed recovered stable";
+
+enum AgnosticFlakyOff {
+    _AGNOSTIC_FLAKY_TEST  = 0;
+    _AGNOSTIC_FLAKY_RUNS  = 8;    # passes and fails; a skip is no run
+    _AGNOSTIC_FLAKY_FAILS = 16;
+    _AGNOSTIC_FLAKY_FLIPS = 24;
+    _AGNOSTIC_FLAKY_LAST  = 32;   # 1 pass, 2 fail, 0 none yet
+    _AGNOSTIC_FLAKY_MIXED = 40;   # the first revision it both passed and failed on, or 0
+    _AGNOSTIC_FLAKY_CLASS = 48;
+    _AGNOSTIC_FLAKY_SIZE  = 56;
+}
+
+fn _agnostic_flaky_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "flaky_tests"), str_from_a(a, AGNOSTIC_FLAKY_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "runs"), str_from_a(a,
+        "1 to 10000 runs, oldest first, each {\"test\": text, \"outcome\": \"pass\" | \"fail\" | \"skip\", "
+        + "\"revision\": text (optional)}, of at most 2000 tests."), str_from_a(a, "array"), 1);
+    return s;
+}
+
+# A flaky test, as answered.
+fn _agnostic_flaky_item_a(a, ctx, t): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "test", load64(t + _AGNOSTIC_FLAKY_TEST));
+    _agnostic_to_int(a, o, "runs", load64(t + _AGNOSTIC_FLAKY_RUNS));
+    _agnostic_to_int(a, o, "fails", load64(t + _AGNOSTIC_FLAKY_FAILS));
+    _agnostic_to_int(a, o, "flips", load64(t + _AGNOSTIC_FLAKY_FLIPS));
+    var fl: f64 = f64_from(load64(t + _AGNOSTIC_FLAKY_FAILS));
+    var rn: f64 = f64_from(load64(t + _AGNOSTIC_FLAKY_RUNS));
+    _agnostic_to_r3(a, o, "fail_rate", fl / rn);
+    if (load64(t + _AGNOSTIC_FLAKY_MIXED) != 0) {
+        _agnostic_to_cstr(a, o, "evidence", "revision");
+        _agnostic_to_str(a, o, "revision", load64(t + _AGNOSTIC_FLAKY_MIXED));
+    } else {
+        _agnostic_to_cstr(a, o, "evidence", "flips");
+    }
+    return o;
+}
+
+# A test of another class, as answered.
+fn _agnostic_flaky_brief_a(a, ctx, t): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "test", load64(t + _AGNOSTIC_FLAKY_TEST));
+    _agnostic_to_int(a, o, "runs", load64(t + _AGNOSTIC_FLAKY_RUNS));
+    _agnostic_to_int(a, o, "fails", load64(t + _AGNOSTIC_FLAKY_FAILS));
+    return o;
+}
+
+fn _agnostic_flaky_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var runs = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "runs"), "runs", 1, _AGNOSTIC_FLAKY_MAX_RUNS);
+    if (runs == 0) { return _agnostic_tr_refuse(rd); }
+    var n = bayan_json_v_arr_len(runs);
+    var tix = _agnostic_tool_index_new(a);
+    var revs = _agnostic_tool_index_new(a);
+    var recs = alloc_via(a, _AGNOSTIC_FLAKY_MAX_TESTS * 8);
+    if (tix == 0 || revs == 0 || recs == 0) { return _agnostic_tool_exhausted(input); }
+    var nt = 0;
+    var skips = 0;
+    var i = 0;
+    while (i < n) {
+        _agnostic_tr_at(rd, "runs", i);
+        var r = _agnostic_tr_object(rd, bayan_json_v_arr_get(runs, i), 0, 1);
+        if (r == 0) { return _agnostic_tr_refuse(rd); }
+        var tname = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(r, "test"), "test", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var outv = bayan_json_v_obj_get_by_cstr(r, "outcome");
+        if (outv == 0) { _agnostic_tr_fail(rd, "outcome", "is required"); }
+        var outcome = _agnostic_tr_word(rd, outv, "outcome", _AGNOSTIC_FLAKY_OUTCOMES, 0);
+        var rev = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(r, "revision"), "revision", 0,
+          AGNOSTIC_TOOL_NAME_MAX);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        var at = _agnostic_tool_index_get(tix, tname);
+        if (at < 0) {
+            if (nt >= _AGNOSTIC_FLAKY_MAX_TESTS) {
+                _agnostic_tr_fail_n(rd, "test", "is past the ", _AGNOSTIC_FLAKY_MAX_TESTS, " tests one call takes");
+                return _agnostic_tr_refuse(rd);
+            }
+            var t0 = alloc_via(a, _AGNOSTIC_FLAKY_SIZE);
+            if (t0 == 0) { return _agnostic_tool_exhausted(input); }
+            memset(t0, 0, _AGNOSTIC_FLAKY_SIZE);
+            store64(t0 + _AGNOSTIC_FLAKY_TEST, tname);
+            _agnostic_tool_index_put(a, tix, tname, nt);
+            store64(recs + nt * 8, t0);
+            at = nt;
+            nt = nt + 1;
+        }
+        var t = load64(recs + at * 8);
+        if (outcome == 2) {
+            skips = skips + 1;
+        } else {
+            var bit = outcome + 1;
+            store64(t + _AGNOSTIC_FLAKY_RUNS, load64(t + _AGNOSTIC_FLAKY_RUNS) + 1);
+            if (bit == 2) { store64(t + _AGNOSTIC_FLAKY_FAILS, load64(t + _AGNOSTIC_FLAKY_FAILS) + 1); }
+            var last = load64(t + _AGNOSTIC_FLAKY_LAST);
+            if (last != 0 && last != bit) { store64(t + _AGNOSTIC_FLAKY_FLIPS, load64(t + _AGNOSTIC_FLAKY_FLIPS) + 1); }
+            store64(t + _AGNOSTIC_FLAKY_LAST, bit);
+            if (rev != 0) {
+                # The outcomes each test had on each revision, keyed by both with a byte neither holds.
+                var sb = str_builder_new_a(a);
+                str_builder_add_a(a, sb, tname);
+                str_builder_putc_a(a, sb, 1);
+                str_builder_add_a(a, sb, rev);
+                var key = str_builder_build_a(a, sb);
+                if (key == 0) { return _agnostic_tool_exhausted(input); }
+                var seen = map_get(revs, key);
+                var now = seen | bit;
+                if (now != seen) { map_set_a(a, revs, key, now); }
+                if (now == 3 && seen != 3 && load64(t + _AGNOSTIC_FLAKY_MIXED) == 0) {
+                    store64(t + _AGNOSTIC_FLAKY_MIXED, rev);
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    # Each test's class, and the lists, in the order the tests first ran.
+    var cls = _agnostic_tool_zeros(a, 5);
+    var lists = alloc_via(a, 4 * 8);
+    if (cls == 0 || lists == 0) { return _agnostic_tool_exhausted(input); }
+    var c = 0;
+    while (c < 4) {
+        var lp = alloc_via(a, nt * 8 + 8);
+        if (lp == 0) { return _agnostic_tool_exhausted(input); }
+        store64(lists + c * 8, lp);
+        c = c + 1;
+    }
+    var counted = 0;
+    var j = 0;
+    while (j < nt) {
+        var u = load64(recs + j * 8);
+        var runs_u = load64(u + _AGNOSTIC_FLAKY_RUNS);
+        var fails_u = load64(u + _AGNOSTIC_FLAKY_FAILS);
+        var flips_u = load64(u + _AGNOSTIC_FLAKY_FLIPS);
+        var k = 0 - 1;
+        if (runs_u > 0) {
+            counted = counted + 1;
+            if (fails_u == 0) { k = 4; }
+            elif (fails_u == runs_u) { k = 1; }
+            elif (load64(u + _AGNOSTIC_FLAKY_MIXED) != 0 || flips_u >= 2) { k = 0; }
+            elif (load64(u + _AGNOSTIC_FLAKY_LAST) == 2) { k = 2; }
+            else { k = 3; }
+        }
+        if (k >= 0) {
+            store64(u + _AGNOSTIC_FLAKY_CLASS, k);
+            var kn = load64(cls + k * 8);
+            if (k < 4) { store64(load64(lists + k * 8) + kn * 8, u); }
+            store64(cls + k * 8, kn + 1);
+        }
+        j = j + 1;
+    }
+    var flaky = load64(lists);
+    _agnostic_tool_sort(a, flaky, load64(cls), &_agnostic_tool_by_int_desc, _AGNOSTIC_FLAKY_FLIPS);
+    _agnostic_tool_sort(a, load64(lists + 8), load64(cls + 8), &_agnostic_tool_by_int_desc, _AGNOSTIC_FLAKY_RUNS);
+
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_int(a, o, "tests", counted);
+    _agnostic_to_int(a, o, "runs", n - skips);
+    _agnostic_to_int(a, o, "skips", skips);
+    var counts = _agnostic_to_obj(a);
+    var e = 0;
+    while (e < 5) {
+        bayan_json_v_obj_set_a(a, counts, _agnostic_tool_word_at(a, _AGNOSTIC_FLAKY_CLASSES, e),
+          bayan_json_v_int_new_a(a, load64(cls + e * 8)));
+        e = e + 1;
+    }
+    _agnostic_to_set(a, o, "counts", counts);
+    _agnostic_to_list(a, o, "flaky", flaky, load64(cls), &_agnostic_flaky_item_a, 0);
+    _agnostic_to_list(a, o, "failing", load64(lists + 8), load64(cls + 8), &_agnostic_flaky_brief_a, 0);
+    _agnostic_to_list(a, o, "regressed", load64(lists + 16), load64(cls + 16), &_agnostic_flaky_brief_a, 0);
+    _agnostic_to_list(a, o, "recovered", load64(lists + 24), load64(cls + 24), &_agnostic_flaky_brief_a, 0);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# test_order (TestExecutionOptimizerTool)
+# ============================================================================
+
+var AGNOSTIC_ORDER_DESC = "Orders tests so likely failures run early: tests touching a changed component first, as a "
+    + "change makes their history a poor guide, then by chance of failing per second of run time. Says how long, "
+    + "on the "
+    + "fail rates given alone, the given order and the new one take on average until the first failure is seen (or the "
+    + "whole run, when nothing fails), in seconds, or in tests when no durations are given.";
+
+var _AGNOSTIC_ORDER_MAX_TESTS = 200;
+var _AGNOSTIC_ORDER_MAX_CHANGED = 200;
+var _AGNOSTIC_ORDER_MAX_COMPONENTS = 32;
+
+enum AgnosticOrderOff {
+    _AGNOSTIC_ORDER_ID      = 0;
+    _AGNOSTIC_ORDER_P       = 8;    # the chance it fails, an f64
+    _AGNOSTIC_ORDER_T       = 16;   # its duration, an f64
+    _AGNOSTIC_ORDER_TOUCHED = 24;   # 1 when it touches a changed component
+    _AGNOSTIC_ORDER_RATIO   = 32;   # p / t, an f64
+    _AGNOSTIC_ORDER_SIZE    = 40;
+}
+
+fn _agnostic_order_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "test_order"), str_from_a(a, AGNOSTIC_ORDER_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "tests"), str_from_a(a,
+        "1 to 200 tests, each {\"id\": text, \"fail_rate\": number from 0 to 1 (0 unless given), \"duration\": seconds "
+        + "above 0, \"components\": [names, at most 32] (optional)}. Give durations for every test or for none."),
+      str_from_a(a, "array"), 1);
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "changed"), str_from_a(a,
+        "Optional: the names of up to 200 components the change touches."), str_from_a(a, "array"), 0);
+    return s;
+}
+
+# Touched first, then by chance of failing per second, then as given.
+fn _agnostic_order_cmp(ctx, x, y): i64 {
+    var tx = load64(x + _AGNOSTIC_ORDER_TOUCHED);
+    var ty = load64(y + _AGNOSTIC_ORDER_TOUCHED);
+    if (tx != ty) { return ty - tx; }
+    return _agnostic_tool_by_f64_desc(_AGNOSTIC_ORDER_RATIO, x, y);
+}
+
+# How long, on average, the `n` tests at `ptr` run in that order until a failure is seen, or all of them
+# when none fails: each test's time, weighted by the chance that every test before it passed.
+fn _agnostic_order_expected(ptr, n): f64 {
+    var acc: f64 = 0.0;
+    var pass: f64 = 1.0;
+    var i = 0;
+    while (i < n) {
+        var t = load64(ptr + i * 8);
+        var ti: f64 = load64(t + _AGNOSTIC_ORDER_T);
+        var pi: f64 = load64(t + _AGNOSTIC_ORDER_P);
+        acc = acc + pass * ti;
+        pass = pass * (1.0 - pi);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn _agnostic_order_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var tests = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "tests"), "tests", 1, _AGNOSTIC_ORDER_MAX_TESTS);
+    var changed = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "changed"), "changed", 0, _AGNOSTIC_ORDER_MAX_CHANGED);
+    if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+    var n = bayan_json_v_arr_len(tests);
+    var cix = _agnostic_tool_index_new(a);
+    var ids = _agnostic_tool_index_new(a);
+    var given = alloc_via(a, n * 8);
+    var order = alloc_via(a, n * 8);
+    if (cix == 0 || ids == 0 || given == 0 || order == 0) { return _agnostic_tool_exhausted(input); }
+    var c = 0;
+    while (c < bayan_json_v_arr_len(changed)) {
+        _agnostic_tr_at(rd, "changed", c);
+        var cn = _agnostic_tr_str(rd, bayan_json_v_arr_get(changed, c), 0, 1, AGNOSTIC_TOOL_NAME_MAX);
+        if (cn == 0) { return _agnostic_tr_refuse(rd); }
+        _agnostic_tool_index_put(a, cix, cn, c);
+        c = c + 1;
+    }
+    var timed = 0;
+    var touched = 0;
+    var total: f64 = 0.0;
+    var nofail: f64 = 1.0;
+    var big: f64 = 1000000.0;
+    var i = 0;
+    while (i < n) {
+        _agnostic_tr_at(rd, "tests", i);
+        var t = _agnostic_tr_object(rd, bayan_json_v_arr_get(tests, i), 0, 1);
+        if (t == 0) { return _agnostic_tr_refuse(rd); }
+        var id = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(t, "id"), "id", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var p: f64 = _agnostic_tr_num(rd, bayan_json_v_obj_get_by_cstr(t, "fail_rate"), "fail_rate", 0.0, 1.0, 0.0,
+          " from 0 to 1");
+        var dv = bayan_json_v_obj_get_by_cstr(t, "duration");
+        var d: f64 = _agnostic_tr_num(rd, dv, "duration", 0.0, big, 1.0, " above 0 and at most 1000000");
+        if (dv != 0 && d <= 0.0) { _agnostic_tr_fail(rd, "duration", "must be a number above 0 and at most 1000000"); }
+        var comps = _agnostic_tr_list(rd, bayan_json_v_obj_get_by_cstr(t, "components"), "components", 0,
+          _AGNOSTIC_ORDER_MAX_COMPONENTS);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (_agnostic_tool_index_put(a, ids, id, i) == 0) {
+            _agnostic_tr_fail_s(rd, "id", "", id, " is given twice");
+            return _agnostic_tr_refuse(rd);
+        }
+        if (dv != 0) { timed = timed + 1; }
+        if (timed != 0 && timed != i + 1) {
+            if (dv != 0) { _agnostic_tr_at(rd, "tests", 0); }
+            _agnostic_tr_fail(rd, "duration",
+              "is missing here and given elsewhere: give durations for every test or for none");
+            return _agnostic_tr_refuse(rd);
+        }
+        var hit = 0;
+        var k = 0;
+        while (k < bayan_json_v_arr_len(comps)) {
+            var ce = bayan_json_v_arr_get(comps, k);
+            if (bayan_json_v_is_str(ce) != 1) {
+                _agnostic_tr_fail(rd, "components", "must be a list of names");
+                return _agnostic_tr_refuse(rd);
+            }
+            if (_agnostic_tool_index_get(cix, bayan_json_v_str(ce)) >= 0) { hit = 1; }
+            k = k + 1;
+        }
+        var rec = alloc_via(a, _AGNOSTIC_ORDER_SIZE);
+        if (rec == 0) { return _agnostic_tool_exhausted(input); }
+        var ratio: f64 = p / d;
+        store64(rec + _AGNOSTIC_ORDER_ID, id);
+        store64(rec + _AGNOSTIC_ORDER_P, p);
+        store64(rec + _AGNOSTIC_ORDER_T, d);
+        store64(rec + _AGNOSTIC_ORDER_TOUCHED, hit);
+        store64(rec + _AGNOSTIC_ORDER_RATIO, ratio);
+        store64(given + i * 8, rec);
+        store64(order + i * 8, rec);
+        touched = touched + hit;
+        total = total + d;
+        nofail = nofail * (1.0 - p);
+        i = i + 1;
+    }
+    _agnostic_tool_sort(a, order, n, &_agnostic_order_cmp, 0);
+
+    var o = _agnostic_to_obj(a);
+    var arr = bayan_json_v_arr_new_a(a);
+    i = 0;
+    while (i < n) {
+        bayan_json_v_arr_push_a(a, arr, bayan_json_v_str_new_a(a, load64(load64(order + i * 8) + _AGNOSTIC_ORDER_ID)));
+        i = i + 1;
+    }
+    _agnostic_to_set(a, o, "order", arr);
+    _agnostic_to_int(a, o, "touched", touched);
+    if (timed == 0) { _agnostic_to_cstr(a, o, "unit", "tests"); } else { _agnostic_to_cstr(a, o, "unit", "seconds"); }
+    _agnostic_to_num(a, o, "total", _agnostic_sig6(total));
+    var expect = _agnostic_to_obj(a);
+    _agnostic_to_num(a, expect, "given", _agnostic_sig6(_agnostic_order_expected(given, n)));
+    _agnostic_to_num(a, expect, "ordered", _agnostic_sig6(_agnostic_order_expected(order, n)));
+    _agnostic_to_set(a, o, "expected_to_first_failure", expect);
+    _agnostic_to_r3(a, o, "chance_of_a_failure", 1.0 - nofail);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# results_summary (DataOrganizationReportingTool)
+# ============================================================================
+
+var AGNOSTIC_SUMMARY_DESC = "Aggregates test results and findings: the totals and pass rate, each category's results "
+    + "with the most failures first, the tests that failed, and the findings counted by severity with the most severe "
+    + "first. It counts what it is given.";
+
+var _AGNOSTIC_SUMMARY_MAX_RESULTS = 5000;
+var _AGNOSTIC_SUMMARY_MAX_FINDINGS = 1000;
+var _AGNOSTIC_SUMMARY_MAX_CATEGORIES = 200;
+var _AGNOSTIC_SUMMARY_TITLE_MAX = 256;
+var _AGNOSTIC_SUMMARY_CATEGORY_MAX = 64;
+
+enum AgnosticSummaryCatOff {
+    _AGNOSTIC_SUM_NAME     = 0;
+    _AGNOSTIC_SUM_PASSED   = 8;
+    _AGNOSTIC_SUM_FAILED   = 16;
+    _AGNOSTIC_SUM_SKIPPED  = 24;
+    _AGNOSTIC_SUM_FINDINGS = 32;
+    _AGNOSTIC_SUM_SIZE     = 40;
+}
+
+enum AgnosticSummaryFindOff {
+    _AGNOSTIC_FIND_TITLE    = 0;
+    _AGNOSTIC_FIND_SEV      = 8;
+    _AGNOSTIC_FIND_CATEGORY = 16;   # 0 when none was given
+    _AGNOSTIC_FIND_SIZE     = 24;
+}
+
+fn _agnostic_summary_schema(a, ctx): i64 {
+    var s = agnosai_tool_schema_new_a(a, str_from_a(a, "results_summary"), str_from_a(a, AGNOSTIC_SUMMARY_DESC));
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "results"), str_from_a(a,
+        "Up to 5000 results, each {\"test\": text, \"outcome\": \"pass\" | \"fail\" | \"skip\", \"category\": text "
+        + "(optional)}."), str_from_a(a, "array"), 0);
+    agnosai_tool_schema_param_a(a, s, str_from_a(a, "findings"), str_from_a(a,
+        "Up to 1000 findings, each {\"title\": text, \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\" | "
+        + "\"info\", \"category\": text (optional)}. Give results, findings or both."), str_from_a(a, "array"), 0);
+    return s;
+}
+
+# The category record for `name`, made on first sight, or 0 past the cap.
+fn _agnostic_summary_cat(a, cix, cats, n_at, name: Str): i64 {
+    var at = _agnostic_tool_index_get(cix, name);
+    if (at >= 0) { return load64(cats + at * 8); }
+    var n = load64(n_at);
+    if (n >= _AGNOSTIC_SUMMARY_MAX_CATEGORIES) { return 0; }
+    var c = alloc_via(a, _AGNOSTIC_SUM_SIZE);
+    if (c == 0) { return 0; }
+    memset(c, 0, _AGNOSTIC_SUM_SIZE);
+    store64(c + _AGNOSTIC_SUM_NAME, name);
+    _agnostic_tool_index_put(a, cix, name, n);
+    store64(cats + n * 8, c);
+    store64(n_at, n + 1);
+    return c;
+}
+
+# A pass rate of `passed` over the runs that passed or failed, or null when none did.
+fn _agnostic_summary_rate_a(a, o, passed, failed): i64 {
+    if (passed + failed == 0) { return _agnostic_to_set(a, o, "pass_rate", bayan_json_v_null_a(a)); }
+    var p: f64 = f64_from(passed);
+    var ran: f64 = f64_from(passed + failed);
+    return _agnostic_to_r3(a, o, "pass_rate", p / ran);
+}
+
+# One category, as answered.
+fn _agnostic_summary_cat_a(a, ctx, c): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "category", load64(c + _AGNOSTIC_SUM_NAME));
+    _agnostic_to_int(a, o, "passed", load64(c + _AGNOSTIC_SUM_PASSED));
+    _agnostic_to_int(a, o, "failed", load64(c + _AGNOSTIC_SUM_FAILED));
+    _agnostic_to_int(a, o, "skipped", load64(c + _AGNOSTIC_SUM_SKIPPED));
+    _agnostic_summary_rate_a(a, o, load64(c + _AGNOSTIC_SUM_PASSED), load64(c + _AGNOSTIC_SUM_FAILED));
+    _agnostic_to_int(a, o, "findings", load64(c + _AGNOSTIC_SUM_FINDINGS));
+    return o;
+}
+
+# One finding, as answered.
+fn _agnostic_summary_find_a(a, ctx, f): i64 {
+    var o = _agnostic_to_obj(a);
+    _agnostic_to_str(a, o, "title", load64(f + _AGNOSTIC_FIND_TITLE));
+    var sev = load64(f + _AGNOSTIC_FIND_SEV);
+    _agnostic_to_set(a, o, "severity", _agnostic_tool_word_v(a, AGNOSTIC_TOOL_SEVERITIES, sev));
+    var cat = load64(f + _AGNOSTIC_FIND_CATEGORY);
+    if (cat != 0) { _agnostic_to_str(a, o, "category", cat); }
+    return o;
+}
+
+fn _agnostic_summary_execute(ctx, input): i64 {
+    var rd = _agnostic_tr_new(input);
+    if (rd == 0) { return _agnostic_tool_exhausted(input); }
+    var a = _agnostic_tr_a(rd);
+    var results = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "results"), "results", 0, _AGNOSTIC_SUMMARY_MAX_RESULTS);
+    var findings = _agnostic_tr_list(rd, _agnostic_tr_param(rd, "findings"), "findings", 0,
+      _AGNOSTIC_SUMMARY_MAX_FINDINGS);
+    if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+    if (results == 0 && findings == 0) {
+        _agnostic_tr_fail(rd, "results", "give results, findings or both");
+        return _agnostic_tr_refuse(rd);
+    }
+    var nr = bayan_json_v_arr_len(results);
+    var nf = bayan_json_v_arr_len(findings);
+    var cix = _agnostic_tool_index_new(a);
+    var cats = alloc_via(a, _AGNOSTIC_SUMMARY_MAX_CATEGORIES * 8);
+    var failed = alloc_via(a, nr * 8 + 8);
+    var finds = alloc_via(a, nf * 8 + 8);
+    var sev = _agnostic_tool_zeros(a, 5);
+    var uncat = str_from_a(a, "uncategorized");
+    if (cix == 0 || cats == 0 || failed == 0 || finds == 0 || sev == 0 || uncat == 0) {
+        return _agnostic_tool_exhausted(input);
+    }
+    var ncat = 0;
+    var passed = 0;
+    var nfail = 0;
+    var skipped = 0;
+    var i = 0;
+    while (i < nr) {
+        _agnostic_tr_at(rd, "results", i);
+        var r = _agnostic_tr_object(rd, bayan_json_v_arr_get(results, i), 0, 1);
+        if (r == 0) { return _agnostic_tr_refuse(rd); }
+        var tname = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(r, "test"), "test", 1, AGNOSTIC_TOOL_NAME_MAX);
+        var outv = bayan_json_v_obj_get_by_cstr(r, "outcome");
+        if (outv == 0) { _agnostic_tr_fail(rd, "outcome", "is required"); }
+        var outcome = _agnostic_tr_word(rd, outv, "outcome", _AGNOSTIC_FLAKY_OUTCOMES, 0);
+        var cname = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(r, "category"), "category", 0,
+          _AGNOSTIC_SUMMARY_CATEGORY_MAX);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        if (cname == 0) { cname = uncat; }
+        var c = _agnostic_summary_cat(a, cix, cats, &ncat, cname);
+        if (c == 0) {
+            _agnostic_tr_fail_n(rd, "category", "is past the ", _AGNOSTIC_SUMMARY_MAX_CATEGORIES,
+              " categories one call takes");
+            return _agnostic_tr_refuse(rd);
+        }
+        if (outcome == 0) {
+            passed = passed + 1;
+            store64(c + _AGNOSTIC_SUM_PASSED, load64(c + _AGNOSTIC_SUM_PASSED) + 1);
+        } elif (outcome == 1) {
+            store64(failed + nfail * 8, tname);
+            nfail = nfail + 1;
+            store64(c + _AGNOSTIC_SUM_FAILED, load64(c + _AGNOSTIC_SUM_FAILED) + 1);
+        } else {
+            skipped = skipped + 1;
+            store64(c + _AGNOSTIC_SUM_SKIPPED, load64(c + _AGNOSTIC_SUM_SKIPPED) + 1);
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < nf) {
+        _agnostic_tr_at(rd, "findings", j);
+        var f = _agnostic_tr_object(rd, bayan_json_v_arr_get(findings, j), 0, 1);
+        if (f == 0) { return _agnostic_tr_refuse(rd); }
+        var title = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(f, "title"), "title", 1,
+          _AGNOSTIC_SUMMARY_TITLE_MAX);
+        var sv = bayan_json_v_obj_get_by_cstr(f, "severity");
+        if (sv == 0) { _agnostic_tr_fail(rd, "severity", "is required"); }
+        var s = _agnostic_tr_word(rd, sv, "severity", AGNOSTIC_TOOL_SEVERITIES, 0);
+        var fc = _agnostic_tr_str(rd, bayan_json_v_obj_get_by_cstr(f, "category"), "category", 0,
+          _AGNOSTIC_SUMMARY_CATEGORY_MAX);
+        if (_agnostic_tr_failed(rd) == 1) { return _agnostic_tr_refuse(rd); }
+        var cat = fc;
+        if (cat == 0) { cat = uncat; }
+        var cr = _agnostic_summary_cat(a, cix, cats, &ncat, cat);
+        if (cr == 0) {
+            _agnostic_tr_fail_n(rd, "category", "is past the ", _AGNOSTIC_SUMMARY_MAX_CATEGORIES,
+              " categories one call takes");
+            return _agnostic_tr_refuse(rd);
+        }
+        store64(cr + _AGNOSTIC_SUM_FINDINGS, load64(cr + _AGNOSTIC_SUM_FINDINGS) + 1);
+        var rec = alloc_via(a, _AGNOSTIC_FIND_SIZE);
+        if (rec == 0) { return _agnostic_tool_exhausted(input); }
+        store64(rec + _AGNOSTIC_FIND_TITLE, title);
+        store64(rec + _AGNOSTIC_FIND_SEV, s);
+        store64(rec + _AGNOSTIC_FIND_CATEGORY, fc);
+        store64(finds + j * 8, rec);
+        store64(sev + s * 8, load64(sev + s * 8) + 1);
+        j = j + 1;
+    }
+    _agnostic_tool_sort(a, cats, ncat, &_agnostic_tool_by_int_desc, _AGNOSTIC_SUM_FAILED);
+    _agnostic_tool_sort(a, finds, nf, &_agnostic_tool_by_int_asc, _AGNOSTIC_FIND_SEV);
+
+    var o = _agnostic_to_obj(a);
+    var tot = _agnostic_to_obj(a);
+    _agnostic_to_int(a, tot, "total", nr);
+    _agnostic_to_int(a, tot, "passed", passed);
+    _agnostic_to_int(a, tot, "failed", nfail);
+    _agnostic_to_int(a, tot, "skipped", skipped);
+    _agnostic_summary_rate_a(a, tot, passed, nfail);
+    _agnostic_to_set(a, o, "results", tot);
+    _agnostic_to_list(a, o, "categories", cats, ncat, &_agnostic_summary_cat_a, 0);
+    _agnostic_to_list(a, o, "failed_tests", failed, nfail, &_agnostic_tool_id_a, 0);
+    var fo = _agnostic_to_obj(a);
+    _agnostic_to_int(a, fo, "total", nf);
+    var e = 0;
+    while (e < 5) {
+        bayan_json_v_obj_set_a(a, fo, _agnostic_tool_word_at(a, AGNOSTIC_TOOL_SEVERITIES, e),
+          bayan_json_v_int_new_a(a, load64(sev + e * 8)));
+        e = e + 1;
+    }
+    _agnostic_to_set(a, o, "findings", fo);
+    _agnostic_to_list(a, o, "top_findings", finds, nf, &_agnostic_summary_find_a, 0);
+    return agnosai_tool_output_ok_a(a, o);
+}
+
+# ============================================================================
+# Registration
+# ============================================================================
+
+# One tool of the batch into `r`. Its name and description stay on the global heap for the process's
+# life, as the engine's own tools' do: mount time, once.
+fn _agnostic_qa_register_one(r, name, desc, schema_fp, execute_fp): i64 {
+    agnosai_tool_registry_register(r, agnosai_tool_new(str_from(name), str_from(desc), schema_fp, execute_fp, 0));
+    return 1;
+}
+
+# Register the batch's eight tools in `r`. Mount time, on the one thread. Answers how many.
+fn agnostic_qa_register_arith(r): i64 {
+    var n = 0;
+    n = n + _agnostic_qa_register_one(r, "risk_scoring", AGNOSTIC_RISK_DESC, &_agnostic_risk_schema,
+      &_agnostic_risk_execute);
+    n = n + _agnostic_qa_register_one(r, "release_readiness", AGNOSTIC_READY_DESC, &_agnostic_ready_schema,
+      &_agnostic_ready_execute);
+    n = n + _agnostic_qa_register_one(r, "defect_risk", AGNOSTIC_DEFECT_DESC, &_agnostic_defect_schema,
+      &_agnostic_defect_execute);
+    n = n + _agnostic_qa_register_one(r, "quality_trend", AGNOSTIC_TREND_DESC, &_agnostic_trend_schema,
+      &_agnostic_trend_execute);
+    n = n + _agnostic_qa_register_one(r, "test_traceability", AGNOSTIC_TRACE_DESC, &_agnostic_trace_schema,
+      &_agnostic_trace_execute);
+    n = n + _agnostic_qa_register_one(r, "flaky_tests", AGNOSTIC_FLAKY_DESC, &_agnostic_flaky_schema,
+      &_agnostic_flaky_execute);
+    n = n + _agnostic_qa_register_one(r, "test_order", AGNOSTIC_ORDER_DESC, &_agnostic_order_schema,
+      &_agnostic_order_execute);
+    n = n + _agnostic_qa_register_one(r, "results_summary", AGNOSTIC_SUMMARY_DESC, &_agnostic_summary_schema,
+      &_agnostic_summary_execute);
+    return n;
+}

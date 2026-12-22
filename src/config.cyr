@@ -57,7 +57,8 @@ enum AgnosticConfigOff {
     AGNOSTIC_CFG_TARGET_HOSTS = 216; # the hosts a target may name, a vec, 0 for none, -1 refused (0.4.0)
     AGNOSTIC_CFG_GPU_TOOLS = 224;   # 1 to run vendor tools at mount, 0 not, -1 refused (0.4.1)
     AGNOSTIC_CFG_MAX_VERSIONS = 232; # versions kept per definition, 1 to 1000, -1 refused (0.4.2)
-    AGNOSTIC_CFG_SIZE      = 240;
+    AGNOSTIC_CFG_MAX_CREWS = 240;   # crews the engine runs at once, 1 to 1000, -1 refused (0.4.6)
+    AGNOSTIC_CFG_SIZE      = 248;
 }
 
 # The service name agnostic's spans are exported under when `OTEL_SERVICE_NAME` is unset or
@@ -91,15 +92,11 @@ var AGNOSTIC_DEFAULT_BACKLOG  = 128;
 # `agnosai_orchestrator_timeout_secs` substitute 3600 silently, so an operator
 # lowering the ceiling would have nothing to lower.
 #
-# ⚠ **There is deliberately no `AGNOSTIC_CREW_MAX_CONCURRENT_TASKS`**, even
-# though `ResourceBudget` has a slot for it. Verified against the bundle:
-# `agnosai_resource_budget_max_concurrent_tasks` has no reader outside its own
-# accessor and the budget serialiser, and `agnosai_orchestrator_budget` has
-# **zero** call sites — the field is stored, rendered, and enforced by nothing.
-# Exposing it would sell an operator a concurrency ceiling that does not exist,
-# which is the precise failure mode `agnostic_config_parse_bounded`'s own comment
-# was written about. The ceiling that *does* work is per-request
-# `max_concurrency` on process `parallel`, which `src/engine/request.cyr` accepts.
+# The budget's concurrency slot is `AGNOSTIC_MAX_CONCURRENT_CREWS`, below: since agnosai 2.4.1 (its F5)
+# it is how many crews the orchestrator runs at once, and a crew past it waits `pending`, in the order
+# it came. Until then nothing read it, and agnostic exposed no setting for it (Settled decisions,
+# 2026-08-21). How many tasks of one crew run at once is still the request's `max_concurrency` on
+# process `parallel`.
 var AGNOSTIC_DEFAULT_CREW_SECS = 3600;
 
 # Where the patra database lives, when AGNOSTIC_DB_PATH says nothing.
@@ -118,10 +115,9 @@ var AGNOSTIC_DEFAULT_DB_PATH = "agnostic.patra";
 # handles, no contention.
 var AGNOSTIC_DEFAULT_AUDIT_PATH = "agnostic-audit.patra";
 
-# What the budget's unenforced concurrency slot is filled with. The engine's own
-# `ResourceBudget::default()` value, so the record serialises identically to one
-# the engine built. Not configurable — see above.
-var AGNOSTIC_ENGINE_BUDGET_CONC = 10;
+# How many crews the engine runs at once when `AGNOSTIC_MAX_CONCURRENT_CREWS` says nothing: the
+# engine's own `ResourceBudget::default()` value.
+var AGNOSTIC_DEFAULT_MAX_CREWS = 10;
 
 # Strict u16 port parse. Returns the port, or -1 for anything malformed.
 #
@@ -471,6 +467,14 @@ fn agnostic_config_parse_max_versions(v: Str): i64 {
     return n;
 }
 
+# `AGNOSTIC_MAX_CONCURRENT_CREWS`: how many crews the engine runs at once, 1 to 1000. -1 for anything
+# else, which refuses to start: 0 would run nothing, and every crew would wait for good.
+fn agnostic_config_parse_max_crews(v: Str): i64 {
+    var n = agnostic_config_parse_bounded(v, 1000);
+    if (n < 1) { return 0 - 1; }
+    return n;
+}
+
 # The shortest `AGNOSTIC_JWT_SECRET`. This module is included on its own by `tests/config.tcyr`, so
 # it cannot read `AGNOSTIC_JWT_SECRET_MIN`; `tests/authn.tcyr` holds the two equal.
 var AGNOSTIC_CONFIG_JWT_SECRET_MIN = 32;
@@ -726,6 +730,12 @@ fn agnostic_config_from_env(): i64 {
     if (raw_mv != 0) { max_versions = agnostic_config_parse_max_versions(str_from(raw_mv)); }
     store64(c + AGNOSTIC_CFG_MAX_VERSIONS, max_versions);
 
+    # How many crews run at once (agnosai's F5): `agnostic_engine_init`.
+    var max_crews = AGNOSTIC_DEFAULT_MAX_CREWS;
+    var raw_mc = getenv("AGNOSTIC_MAX_CONCURRENT_CREWS");
+    if (raw_mc != 0) { max_crews = agnostic_config_parse_max_crews(str_from(raw_mc)); }
+    store64(c + AGNOSTIC_CFG_MAX_CREWS, max_crews);
+
     # A tenant's limits, when its row sets none: `src/auth/tenantlimit.cyr`. 0 is no limit.
     store64(c + AGNOSTIC_CFG_TENANT_RATE, _agnostic_config_int_env("AGNOSTIC_TENANT_RATE_LIMIT", 0, 1000000));
     store64(c + AGNOSTIC_CFG_TENANT_CREWS, _agnostic_config_int_env("AGNOSTIC_TENANT_MAX_CREWS", 0, 1000000));
@@ -840,6 +850,12 @@ fn agnostic_config_metrics_token(c): i64 {
 fn agnostic_config_max_versions(c): i64 {
     if (c == 0) { return 50; }
     return load64(c + AGNOSTIC_CFG_MAX_VERSIONS);
+}
+
+# How many crews the engine runs at once.
+fn agnostic_config_max_crews(c): i64 {
+    if (c == 0) { return AGNOSTIC_DEFAULT_MAX_CREWS; }
+    return load64(c + AGNOSTIC_CFG_MAX_CREWS);
 }
 
 # Whether vendor tools run at mount.
@@ -978,6 +994,7 @@ fn agnostic_config_invalid(c): i64 {
     if (load64(c + AGNOSTIC_CFG_TARGET_HOSTS) == 0 - 1) { return 1; }
     if (load64(c + AGNOSTIC_CFG_GPU_TOOLS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_MAX_VERSIONS) < 0) { return 1; }
+    if (load64(c + AGNOSTIC_CFG_MAX_CREWS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_TENANT_RATE) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_TENANT_CREWS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_ADDR) == 0 - 1) { return 1; }

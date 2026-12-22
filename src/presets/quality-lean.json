@@ -27,7 +27,10 @@
       "backstory": "You are a versatile QA Executor who handles the full breadth of test execution for lean teams. You combine regression testing, synthetic data generation, visual regression, flaky test detection, UX usability testing, localization validation, and cross-platform coverage into a single efficient workflow.",
       "focus": "Consolidated test execution, data generation, optimization, UX, localization",
       "domain": "quality",
-      "tools": [],
+      "tools": [
+        "TestExecutionOptimizerTool",
+        "FlakyTestDetectionTool"
+      ],
       "complexity": "medium",
       "celery_queue": "qa_executor",
       "redis_prefix": "executor"
@@ -41,7 +44,13 @@
       "focus": "Reporting, data aggregation, traceability, coverage analysis, security, performance",
       "domain": "quality",
       "tools": [
-        "SecurityAssessmentTool"
+        "DataOrganizationReportingTool",
+        "SecurityAssessmentTool",
+        "TestTraceabilityTool",
+        "DefectPredictionTool",
+        "QualityTrendAnalysisTool",
+        "RiskScoringTool",
+        "ReleaseReadinessTool"
       ],
       "complexity": "medium",
       "celery_queue": "qa_analyst",

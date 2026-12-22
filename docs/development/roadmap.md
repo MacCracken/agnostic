@@ -43,15 +43,29 @@ The tool loop is on and a crew's agents call what resolves
 preset declares only a class name and a `focus`, so each tool is designed for agnostic as it is written.
 
 - [ ] **M6**: every one of the 38 names resolved, written or struck, with a miss an error. A name goes back in
-  its presets when its tool is written.
-- [ ] **The reviewer preset**, once F9 hands a dependent task its dependencies' outputs (agnosai 2.4.x).
+  its presets when its tool is written. **The order, tool by tool, is under [M6](#m6--qa-tool-surface).** The first
+  batch shipped at 0.4.6 (ADR 0041); the second, compliance, is next, one patch release a batch.
+- [ ] **The reviewer preset.** agnosai 2.4.2 hands a `dag` task each of its dependencies' answers (the first half of
+  its F9), so this waits on nothing: the preset, its review task's `output_schema` verdict, and its docs.
+- [ ] **Approvals** (agnosai F3, 2.4.0). A task's `risk: high` waits for a reviewer, so since 0.4.6 agnostic keeps it
+  and does not forward it, named in `unforwarded`. Forwarding it needs a decision a person can take: a route that lists
+  a tenant's pending tasks and one that decides (`agnosai_approval_gate_pending_tasks_a`,
+  `agnosai_approval_submit_decision`), a permission for it, `awaiting_approval` as a crew and a task status, and each
+  decision on the audit trail. F3's harness rule below goes into its ADR. M9's "which crew needs me?" badge reads it.
+- [ ] **`hierarchical`** (agnosai F2, 2.4.3). The engine runs it with a manager named by its agent key, and a request has
+  no way to name one yet. F2's harness rule goes into its ADR.
+- [ ] **An agent's personality** (agnosai 2.7.0, its ADR 043). The scorer measures a profile against a task's
+  `personality_trait` or `personality_group`, and agnostic refuses `personality` on an agent. Decide its wire form, then
+  forward both.
 - [ ] **Fleet routes wait for a fleet** (Settled decisions, 2026-11-06).
-- [ ] **Tool upload** (G10), once it has a sandbox.
+- [ ] **Tool upload** (G10). agnosai's confined tiers exist since 2.3.4, so what is left is its form: see
+  *Decisions awaiting the user*.
 - [ ] **The model picker** (M9), on agnosai's model catalog.
 
 ### 0.5.x — MCP, reports and streaming (M7, M8, M9)
 
-Waits on agnosai 2.6.x for MCP 2026-07-28 and A2A v1.0.x.
+agnosai 2.6.0 serves MCP 2026-07-28 and A2A v1.0 (its `agnosai_route_mcp_h_a` and `agnosai_route_a2a_*`), so this line
+waits on nothing of agnosai's.
 
 - [ ] **M7**: `/mcp`, `/api/v1/mcp/invoke`, A2A, and the daimon registrar. MCP mirrors agnostic's API and
   carries the 38 QA tools, each run as a job. Details under M7.
@@ -62,8 +76,10 @@ Waits on agnosai 2.6.x for MCP 2026-07-28 and A2A v1.0.x.
 - [ ] **Scheduled reports and delivery** (G6), on M8 and the webhook.
 - [ ] **Health alerts** (G8), on the webhook.
 - [ ] **M9**: streaming crew events, reports in the shell, and the "which crew needs me?" badge, which
-  needs agnosai F3.
+  needs agnostic's approvals (0.4.x, on agnosai F3).
 - [ ] **Text search across crews** (G9).
+- [ ] **A crew a restart interrupted resumes** (agnosai F4, 2.5.0): its durable crew log and
+  `agnosai_orchestrator_recover` turn an `interrupted` crew (ADR 0013) into one that goes on.
 
 ### 1.0.0 — the freeze
 
@@ -142,21 +158,56 @@ implementation against its intent, not as a port of working code. A preset decla
 and an agent's `focus`. The rest of that intent is in the Python tool classes, the only copy.
 
 - [ ] **The ledger reaches 0.** `src/engine/tools.cyr` holds the 38 names, pinned by `tests/tools.tcyr`, and
-  **2 of 38 resolve** ([`state.md`](state.md), M6). M6 is done when every name resolves, or is struck with its
-  reason. Do not close the gap with a case transform (`state.md`, M6). The browser and device tools wait on yantra.
+  **10 of 38 resolve** ([`state.md`](state.md), M6). M6 is done when every name resolves, or is struck with its
+  reason. Do not close the gap with a case transform, or with a stub that answers nothing (`state.md`, M6).
+
+**The plan: what each of the 28 is, in the order to write them.** Each batch is a patch release. Read the former class
+for its intent (`python-port/agents/{analyst,junior,senior,manager,performance,security_compliance}/`), and only for that.
+
+⚠ **Much of the former code computed nothing, so do not port it.** `PerformanceMonitoringTool` and
+`ResilienceValidationTool` return constants. `ModelBasedTestingTool` hard-codes one e-commerce state machine whatever it
+is given, and `EdgeCaseAnalysisTool` returns the same list for any feature. `RiskScoringTool`, `QualityTrendAnalysisTool` and
+`FlakyTestDetectionTool` invent sample data when given none, and `MobileAppTestingTool` answers with `random`. A tool here
+computes from its input or measures its target. Missing input is an error, never a sample.
+
+| Batch | Tools | What each one does |
+|---|---|---|
+| 2. Compliance: one engine, five tables | `GDPRComplianceTool`, `PCIDSSComplianceTool`, `SOC2ComplianceTool`, `ISO27001ComplianceTool`, `HIPAAComplianceTool` | A table of controls for each standard, held against evidence the caller supplies. The answer says it is an assessment of what it was told, and never that a system is compliant |
+| 3. Generators, with no model inside | `EdgeCaseAnalysisTool`, `ModelBasedTestingTool`, `SyntheticDataGeneratorTool`, `AutonomousTestDataGeneratorTool` | Boundary values from a field spec; paths through a state machine the caller gives; test data from a schema, from a seed so a run can be repeated. The two data tools may be one tool behind two names |
+| 4. Reaching the target | `RegressionTestingTool` (its API steps), `PerformanceProfilingTool`, `PerformanceMonitoringTool`, `ComprehensiveSecurityAssessmentTool` | Each held to the target by the registry's gate, through `agnosai_guarded_fetch*` or sandhi with read limits. Latency per endpoint against a baseline; a low-rate sampler over time; headers, TLS, CORS and disclosure, and it earns "comprehensive" only if it does more than `security_audit` |
+| 5. Waits on yantra (D4) | `VisualRegressionTool`, `UXUsabilityTestingTool`, `LocalizationTestingTool`, `SelfHealingTool`, `RegressionTestingTool`'s browser steps | Needs `Page.captureScreenshot`, which yantra 1.0.11 does not have, to be filed with yantra. yantra is on Cyrius 6.7.9 and rosnet on 6.6.2, so each needs a release on the pin's line first. chitra and ranga are on it |
+| Asked | The other eleven | Under *Decisions awaiting the user* |
+
+**Writing one, start to finish:**
+
+1. A tool is `agnosai_tool_new(name, description, &schema_fp, &execute_fp, 0)`: agnosai's `docs/guides/adding-tools.md`. Put
+   them in `src/tools/`, one file a batch, beside `src/tools/common.cyr`, whose reader names the first thing wrong by its
+   path and whose answer builders round and cap; `src/tools/arith.cyr` is the first batch, and ADR 0041 its rules. The
+   engine name is snake_case and fits `^[a-zA-Z0-9_-]{1,64}$`, and the description states what it really does.
+2. Everything it builds goes in `agnosai_tool_input_alloc(input)`, so a call leaves 0 B on the global heap, and a suite
+   holds that. A model wrote the arguments, so cap every list and every string, and refuse the rest with
+   `agnosai_tool_output_err_a`. A result is cut at 32 KiB, so answer in summaries with the worst items first.
+3. A tool that reaches a URL calls `agnosai_tool_target_refused(input, url)` first. It runs on a task's thread, and reaches
+   no store: patra leaves a page slab on every thread that writes (ADR 0040).
+4. Register it in `agnostic_qa_catalog_init`, add its row to `agnostic_qa_tools_init` (an entry is a claim that it does the
+   job), and put its name back on the agents that held it: `git show 0.4.4:src/presets/quality-<x>.json`. A suite that
+   includes `src/engine/tools.cyr` on its own includes the batch's file too (`tests/crew_request.tcyr`).
+5. Move the pins: `tests/tools.tcyr` (resolved and unresolved), `tests/presets.tcyr` (the distinct names),
+   `tests/crew_body.tcyr` (the numbers on the wire), and this file's and `state.md`'s count.
+6. Prove it: answers worked out by hand or by another program, every refusal, the allocation bound, and mutants of each rule
+   (`tests/qa_arith.tcyr` is the shape). Give `scripts/fake-gateway.py`'s `ARGS` the tool's arguments for the boot probe's
+   real call. Test in a growable arena, as the loop's are. An API change regenerates the schema, and a new response shape
+   updates `skills/agnostic/SKILL.md`.
+
 - [ ] **A reviewer preset — the QA shape of the most robust multi-agent pattern.** One task does
   the work, and a dependent review task with a clean context and an `output_schema` verdict
   checks it. This is Cognition's single writer plus reviewer, and Claude's adversarial
   verification. Why it is here: the
   [landscape review](research/2026-10-03-herdr-and-multi-agent-landscape.md) §5 B2.
-  - ⚠ **Not expressible today, corrected 2026-10-07.** The review called it "expressible as a DAG
-    today, so it needs no engine change". It is not: agnosai's DAG only orders tasks. A task's
-    prompt is its own context and description (`_agnosai_crew_build_request`); no runner hands a
-    dependent task its dependencies' outputs (`_agnosai_crew_run_dag` keeps them in `completed`
-    only to decide what is ready). So the review task would have nothing to review.
-  - Needs, in order: (1) agnosai hands a dependent task its dependencies' outputs, as data, in its
-    context — the first half of agnosai **F9**, whose harness rule (a hand-off is as untrusted as
-    what it summarised) applies; (2) the preset and its documentation. A task's `output_schema` is
+  - **Expressible since agnosai 2.4.2.** A `dag` task built with its dependencies is given each one's answer, up to
+    `AGNOSAI_HANDOFF_MAX_BYTES`, inside `<user_input field="dependency_result">`, as data; a failed dependency's text
+    is not passed. That is the first half of agnosai **F9**, whose harness rule (a hand-off is as untrusted as what it
+    summarised) its ADR holds. What is left is the preset and its documentation. A task's `output_schema` is
     forwarded since 0.4.0 ([ADR 0031](../adr/0031-output-schema-takes-what-the-engine-checks.md)).
 - [ ] **What a crew's target still needs** ([ADR 0029](../adr/0029-the-operator-lists-the-hosts-a-crew-may-test.md)
   has the rest):
@@ -295,7 +346,7 @@ owed for 1.0.0:
   (ADR 0009), but it is still a one-second poll. Needs a transport that does not hold a pooled
   worker per watcher.
 - [ ] M8's reports, once they exist, as views or downloads from the shell.
-- [ ] **"Which crew needs me?"** Once agnosai F3 ships, show `awaiting_approval` as a crew
+- [ ] **"Which crew needs me?"** Once agnostic serves approvals (agnosai F3 shipped in 2.4.0; *Approvals*, 0.4.x), show `awaiting_approval` as a crew
   status and in its events. Roll it up as a badge from task to crew to tenant in Crews and
   Swarm Command, with an approve/reject action behind a permission. This is the HITL surface
   agnostic has none of today. The model is herdr's `blocked` roll-up (landscape review H2).
@@ -304,26 +355,28 @@ owed for 1.0.0:
   `src/webgui/plugins/library/index.html:705`) and Swarm Command's Live tab, one field per role
   (`paneLive`, `src/webgui/plugins/swarm/index.html`, checked against `RE_LIVE_MODEL` at `:2063`). Both say
   that leaving it empty means "the server's default", which today is agnosai's `llama3:70b` or
-  `llama3:405b` (see *Waiting on agnosai*). Offer the ids hoosh's `GET /v1/models/catalog` lists, with each
-  one's provider, context window and price, through an agnostic route, so the browser never holds the
-  gateway's address or `AGNOSTIC_LLM_API_KEY`. Keep free text for an id the catalog does not list. With no
-  `AGNOSTIC_LLM_URL` (placeholder mode) the route says there is no gateway and the field stays plain. Once
-  B33 ships, the route serves agnosai's cached copy rather than a second fetch, and an empty field says what
-  agnosai picks for the agent's complexity. The route sits behind a permission, as the presets list does
-  (`presets:read`); the route, its permission and the cache go in an ADR.
+  whatever agnosai picks from the catalog for the agent's complexity (ADR 030 at agnosai). Offer the ids the catalog lists,
+  each with its provider, tier, price and whether it takes tools, through an agnostic route, so the browser never holds the
+  gateway's address or `AGNOSTIC_LLM_API_KEY`.
+  - The route reads `agnosai_model_catalog_of(client)`, then `agnosai_model_catalog_get` and `agnosai_model_entry_*`. agnosai
+    keeps one catalog per gateway, so a client agnostic builds with `agnosai_hoosh_client_new` from the same URL reads
+    the same one, with no second fetch to keep current.
+  - ⚠ The first read is a GET to the gateway. Make it at mount or off a request worker, so a slow gateway cannot hold a
+    worker for a page's dropdown.
+  - Keep free text for an id the catalog does not list. With no `AGNOSTIC_LLM_URL` (placeholder mode) the route says
+    there is no gateway and the field stays plain. An empty field says what agnosai would pick for that complexity:
+    `agnosai_model_for_tier_a`. An agent with tools is chosen for under the tools rule, so the list says which take them.
+  - It sits behind a permission (`models:read`, in `src/webgui/permissions.json`), as `presets:read` does. Three places
+    take a model: the Library's agent editor, Swarm Command's Live tab and the Crews composer. The route, the permission
+    and the read's timing go in an ADR.
 
 ## Waiting on agnosai (release agnosai, then re-pin)
 
-Each of these is filed on agnosai's roadmap, under **F** ("Past parity").
-
-- **F2 — hierarchical wired:** agnostic then accepts `hierarchical`, which
-  `agnostic_process_from_wire` (`src/engine/request.cyr:149-159`) leaves out today, so it is a 400.
-- **F3 — approvals plus a lifecycle contract with `seq`:** builds on the event and status
-  semantics agnosai's B17 fixed in 2.1.5, and feeds M9's roll-up. It is also what would give a
-  per-task snapshot that a reader who fell past the event ring (`missed`) can resync from mid-run.
-- **F4 — durable crew log:** turns an `interrupted` crew (ADR 0013) into a resumable one.
-- **F5 — budgets and caps:** brings back an `AGNOSTIC_CREW_MAX_CONCURRENT_TASKS` that is actually
-  enforced.
+Each was filed on agnosai's roadmap, under **F** ("Past parity"), and each has shipped, so each is now an item of the
+release plan above: **F2** hierarchical (2.4.3), **F3** approvals and `seq` (2.4.0; a mid-run resync is 2.5.0's
+`agnosai_orchestrator_crew_snapshot_a`), **F4** the durable crew log (2.5.0), **F5** budgets and caps (2.4.1, and agnostic's
+`AGNOSTIC_MAX_CONCURRENT_CREWS` since 0.4.6), and **F9**'s first half, the hand-off (2.4.2). Nothing agnostic owes waits on
+agnosai today but the `_a` team member under *Upstream*.
 
 **What agnostic will hold them to — harness rules, recorded 2026-10-07.** From a comparison with
 [turnstone](https://github.com/turnstonelabs/turnstone), a self-hosted, tool-using agent harness,
@@ -398,6 +451,10 @@ to remove.
 
 ### Performance
 
+- [ ] **On the Raspberry Pi, load-test step 9 failed once** (0.4.6, 2026-12-21): 19 of 900 tool-calling crews ended `failed`
+  after steps 1 to 7. Step 9 alone passed four runs of four and the whole sequence passed once more. The script removes its
+  work directory, so the error went with it: keep the directory and print a failed crew's `error` when a step fails, then
+  run the sequence on the Pi until it shows again.
 - [ ] **A burst past the ledger's 1024 crews in flight** reads `unknown` for the crews it pushes out. By design, but a real
   gateway keeps a crew in flight far longer than a placeholder does, so one burst reaches it (found by load-test step 9).
 
@@ -459,6 +516,13 @@ Each is fixed at its source and reaches agnostic by a re-pin. Filings are in eac
   one page since 0.2.3 and patra still scans and sorts the tenant's history first: 55 ms a request at
   10,000 crews, under the store lock, and it grows with the history. A second index on a table, or a
   composite one on (`scope`, `submitted`), ends it. Filed with patra.
+- [ ] → **patra**: with 1.17.3, the 6.7.24 fold, load-test step 8's resident growth a crew varies from run to run: 448,
+  1,196 and 1,682 B over three full runs of 0.4.6, where 0.4.5 read 914 B in each, and 0.4.6 with patra 1.16.6 put back
+  read 932 and 914 B (2026-12-21). Step 8's check that memory stops growing passed every time, so it is no leak. Find
+  what 1.17.3 holds that 1.16.6 did not, then file it with patra.
+- [ ] → **libro**: a release on cyrius 6.7.24, with patra 1.17.3 and sigil 3.14.9. libro 2.11.3 declares patra 1.16.6, so
+  `cyrius.lock` pins 1.16.6's commit while `lib/patra.cyr` holds the 6.7.24 fold, 1.17.3 (`cyrius deps` keeps the stdlib
+  leaf): the lock names bytes `lib/` does not hold (`docs/architecture/002`). Re-pin `[deps.libro]` once it is tagged.
 - [ ] → **agnosai**: an `_a` form of `agnosai_team_member_new`. Without one, `src/engine/team.cyr` builds
   the record from its enum offsets, so that a team crew keeps nothing on the global heap (ADR 0037).
 - [ ] → **bote**, through agnosai's tool registry (F1): the client half of MCP, so a crew's agents
@@ -471,7 +535,25 @@ Each is fixed at its source and reaches agnostic by a re-pin. Filings are in eac
 
 ## Decisions awaiting the user
 
-None open. The answers are under *Settled decisions*.
+Each is the user's, with a recommendation. Ask, record the answer under *Settled decisions*, and then do it. D4 said "full"
+QA tools, so striking one is a change to that.
+
+- **The four that only asked a model:** `TestPlanDecompositionTool`, `FuzzyVerificationTool`, `AITestGenerationTool` and
+  `CodeAnalysisTestGeneratorTool`. The agent calling them is a model, so such a tool is the same model asked again on a
+  second bill, measuring nothing. *Recommended: strike them.* If one is kept it
+  needs a real computation, as the code analyser's parsing would, for a language agnostic can parse.
+- **The five that need what no repo here has:** `MobileAppTestingTool`, `DesktopAppTestingTool` and `CrossPlatformTestingTool`
+  need a device farm or Appium, and the former code answered with `random` or a config's own words. `AdvancedProfilingTool`
+  needs a profiler inside the system under test. `ResilienceValidationTool` needs fault injection, and the former code
+  returned constants. *Recommended: strike them, each with what would bring it back recorded under Later.*
+- **The two that never had a class:** `CIPipelineIntegrationTool` can be agnosai's `delta_trigger_pipeline`, `delta_get_pipeline`
+  and `delta_list_repos` (`agnosai_register_delta_builtins`) with a configured Delta URL. *Recommended: register those and map the
+  name, once a Delta service is in reach.* `ArtifactManagementTool` needs the artefact store M8 would build first.
+  *Recommended: strike it until that store exists.*
+- **Tool upload (G10), its form.** agnosai's process and Python tiers are confined since 2.3.4, and a WASM module is
+  checked at load since 2.3.5, where wasmtime is installed. Open: which of those it takes, who may upload (SUPER, as a
+  plugin switch is?), whether a tool survives a restart, and how a tenant's tool is kept from another's. Neither tier
+  isolates the network. *Recommended: WASM only, by SUPER, stored, and per deployment first.*
 
 ## Later — recorded, not scheduled
 
@@ -587,7 +669,8 @@ own section below.
 - **2026-08-21 — `AGNOSTIC_CREW_MAX_CONCURRENT_TASKS` stays out until agnosai F5 enforces it.** It
   was removed before it shipped: `agnosai_orchestrator_budget` had no call sites and nothing read
   `max_concurrent_tasks`. `max_duration_secs` is read, so `AGNOSTIC_CREW_TIMEOUT_SECS` stays.
-  (CHANGELOG 0.1.1, Removed.)
+  (CHANGELOG 0.1.1, Removed.) F5 landed in agnosai 2.4.1, where the slot is how many crews run at once, so at 0.4.6 it came
+  back as `AGNOSTIC_MAX_CONCURRENT_CREWS`, 1 to 1000, default 10.
 - **2026-08-21 — Audit point 6 (path traversal): no request input reaches the filesystem.** Only
   `patra_open` and `patrastore_open` touch disk, both with operator config (`AGNOSTIC_DB_PATH`,
   `AGNOSTIC_AUDIT_PATH`). Persistence is a database keyed by validated identifiers, and those are

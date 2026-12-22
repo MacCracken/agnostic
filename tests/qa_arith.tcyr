@@ -1,0 +1,667 @@
+# agnostic/tools/arith — M6's first batch (0.4.6, ADR 0041).
+#
+# Each tool is a pure function of its arguments, so this suite holds three things of each:
+#
+#   1. **The answer, whole.** Every pinned answer was worked out by hand from the input beside it, and the
+#      working is in the comment above it. A change to any number, order or key fails the pin.
+#   2. **Every refusal, by its words.** A model reads the error and mends its call, so the message is the
+#      contract: what was wrong, and where, by path.
+#   3. **Nothing on the global heap.** A call builds in its own allocator, the tool loop's arena, so a crew
+#      that calls a tool a thousand times keeps nothing of it.
+include "src/app.cyr"
+
+# The answer of `fp` to the arguments `body`, as JSON text in `a`, or `ERR <message>`.
+fn _t_call(a, fp, body): i64 {
+    var v = bayan_json_v_parse_a(a, str_from_a(a, body));
+    if (v == 0) { return str_from_a(a, "BAD TEST JSON"); }
+    var input = agnosai_tool_input_from_value_a(a, v);
+    agnosai_tool_input_with_alloc(input, a);
+    var out = fncall2(fp, 0, input);
+    if (out == 0) { return str_from_a(a, "NO OUTPUT"); }
+    if (agnosai_tool_output_success(out) == 1) {
+        return bayan_json_v_build_a(a, agnosai_tool_output_result(out));
+    }
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "ERR ");
+    str_builder_add_a(a, sb, agnosai_tool_output_error(out));
+    return str_builder_build_a(a, sb);
+}
+
+# Whether `fp` answers `body` with exactly `want`. Prints both when it does not.
+fn _t_is(a, fp, body, want): i64 {
+    var got = _t_call(a, fp, body);
+    if (str_eq_cstr(got, want) == 1) { return 1; }
+    println("  want:");
+    println(want);
+    println("  got:");
+    str_println(got);
+    return 0;
+}
+
+# A JSON list of `n` entries, each `pre` + its index + `post`, joined by commas, in `a`.
+fn _t_many(a, head, n, pre, post, tail): i64 {
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, head);
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { str_builder_putc_a(a, sb, 44); }
+        str_builder_add_cstr_a(a, sb, pre);
+        str_builder_add_int_a(a, sb, i);
+        str_builder_add_cstr_a(a, sb, post);
+        i = i + 1;
+    }
+    str_builder_add_cstr_a(a, sb, tail);
+    return str_data(str_builder_build_a(a, sb));
+}
+
+# ---------------------------------------------------------------------------
+# risk_scoring
+# ---------------------------------------------------------------------------
+
+fn test_risk_answer() {
+    test_group("arith/risk");
+    var a = arena_allocator_growable(1048576);
+    # Weights 2, 1, 1 over technical, business, schedule: a sum of 4.
+    #   F1: (2 x 0.9 + 0.8 + 0.7) / 4 = 3.3 / 4 = 0.825, critical; technical adds 1.8, the most.
+    #   F2: (2 x 0.1 + 0.3 + 0.5) / 4 = 1.0 / 4 = 0.25, low; schedule adds 0.5.
+    #   F3: (2 x 0.5 + 0.6 + 0.7) / 4 = 2.3 / 4 = 0.575, medium, under 0.6; technical adds 1.0.
+    #   Mean (0.825 + 0.25 + 0.575) / 3 = 0.55. The weights answered are each over 4.
+    assert_eq(_t_is(a, &_agnostic_risk_execute,
+        "{\"items\":[{\"id\":\"F1\",\"name\":\"Login\",\"ratings\":{\"technical\":0.9,\"business\":0.8,"
+        + "\"schedule\":0.7}},"
+        + "{\"id\":\"F2\",\"ratings\":{\"technical\":0.1,\"business\":0.3,\"schedule\":0.5}},"
+        + "{\"id\":\"F3\",\"ratings\":{\"schedule\":0.7,\"technical\":0.5,\"business\":0.6}}],"
+        + "\"weights\":{\"technical\":2,\"business\":1,\"schedule\":1}}",
+        "{\"items\":[{\"id\":\"F1\",\"name\":\"Login\",\"score\":0.825,\"level\":\"critical\","
+        + "\"driver\":\"technical\"},"
+        + "{\"id\":\"F3\",\"score\":0.575,\"level\":\"medium\",\"driver\":\"technical\"},"
+        + "{\"id\":\"F2\",\"score\":0.25,\"level\":\"low\",\"driver\":\"schedule\"}],"
+        + "\"count\":3,\"mean\":0.55,\"max\":0.825,\"levels\":{\"critical\":1,\"high\":0,\"medium\":1,\"low\":1},"
+        + "\"weights\":{\"technical\":0.5,\"business\":0.25,\"schedule\":0.25}}"), 1,
+      "⭐ weighted, ranked riskiest first, each level and driver; an item may list its ratings in any order");
+
+    # Equal weights when none are given; a tie keeps the order given; a level is read off the score as
+    # answered, so 0.3996 answers 0.4 and is medium, and 0.3993 answers 0.399 and is low. The mean is
+    # 2.7989 / 6 = 0.46648.
+    assert_eq(_t_is(a, &_agnostic_risk_execute,
+        "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0.6}},{\"id\":\"b\",\"ratings\":{\"x\":0.8}},"
+        + "{\"id\":\"c\",\"ratings\":{\"x\":0.6}},{\"id\":\"d\",\"ratings\":{\"x\":0.3996}},"
+        + "{\"id\":\"e\",\"ratings\":{\"x\":0.3993}},{\"id\":\"f\",\"ratings\":{\"x\":0}}]}",
+        "{\"items\":[{\"id\":\"b\",\"score\":0.8,\"level\":\"critical\",\"driver\":\"x\"},"
+        + "{\"id\":\"a\",\"score\":0.6,\"level\":\"high\",\"driver\":\"x\"},"
+        + "{\"id\":\"c\",\"score\":0.6,\"level\":\"high\",\"driver\":\"x\"},"
+        + "{\"id\":\"d\",\"score\":0.4,\"level\":\"medium\",\"driver\":\"x\"},"
+        + "{\"id\":\"e\",\"score\":0.399,\"level\":\"low\",\"driver\":\"x\"},"
+        + "{\"id\":\"f\",\"score\":0.0,\"level\":\"low\"}],"
+        + "\"count\":6,\"mean\":0.466,\"max\":0.8,\"levels\":{\"critical\":1,\"high\":2,\"medium\":1,\"low\":2},"
+        + "\"weights\":{\"x\":1.0}}"), 1,
+      "⭐ the boundaries, ties in the order given, and no driver for a score of 0");
+
+    # A half rounds away from zero, as a reader rounds it: (0.725 + 0.4) / 2 = 0.5625 answers 0.563.
+    assert_eq(_t_is(a, &_agnostic_risk_execute,
+        "{\"items\":[{\"id\":\"F1\",\"ratings\":{\"t\":0.8,\"b\":0.5}},{\"id\":\"F2\",\"ratings\":{\"t\":0.2,"
+        + "\"b\":1}}],"
+        + "\"weights\":{\"t\":3,\"b\":1}}",
+        "{\"items\":[{\"id\":\"F1\",\"score\":0.725,\"level\":\"high\",\"driver\":\"t\"},"
+        + "{\"id\":\"F2\",\"score\":0.4,\"level\":\"medium\",\"driver\":\"b\"}],"
+        + "\"count\":2,\"mean\":0.563,\"max\":0.725,\"levels\":{\"critical\":0,\"high\":1,\"medium\":1,\"low\":0},"
+        + "\"weights\":{\"t\":0.75,\"b\":0.25}}"), 1, "a half rounds away from zero");
+}
+
+fn test_risk_refusals() {
+    test_group("arith/risk-refused");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_risk_execute;
+    assert_eq(_t_is(a, fp, "{}", "ERR items: is required"), 1, "no items");
+    assert_eq(_t_is(a, fp, "{\"items\":{}}", "ERR items: must be a list"), 1, "items that are no list");
+    assert_eq(_t_is(a, fp, "{\"items\":[]}", "ERR items: must not be empty"), 1, "⭐ none: no sample is made up");
+    assert_eq(_t_is(a, fp, _t_many(a, "{\"items\":[", 201, "{\"id\":\"i", "\",\"ratings\":{\"x\":0}}", "]}"),
+        "ERR items: must hold at most 200 entries"), 1, "past the cap");
+    assert_eq(_t_is(a, fp, "{\"items\":[1]}", "ERR items[0]: must be an object"), 1, "an item that is no object");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\"}]}", "ERR items[0].ratings: is required"), 1, "no ratings");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{}}]}",
+        "ERR items[0].ratings: must rate at least one dimension"), 1, "ratings of nothing");
+    assert_eq(_t_is(a, fp, _t_many(a, "{\"items\":[{\"id\":\"a\",\"ratings\":{", 17, "\"d", "\":0", "}}]}"),
+        "ERR items[0].ratings: must rate at most 16 dimensions"), 1, "too many dimensions");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}},{\"ratings\":{\"x\":0}}]}",
+        "ERR items[1].id: is required"), 1, "⭐ an item with no id, by its path");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}},{\"id\":\"a\",\"ratings\":{\"x\":0}}]}",
+        "ERR items[1].id: 'a' is given twice"), 1, "an id twice");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}},{\"id\":\"b\",\"ratings\":{\"x\":1.5}}]}",
+        "ERR items[1].ratings: 'x' must be a number from 0 to 1"), 1, "⭐ a rating out of range");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":\"high\"}}]}",
+        "ERR items[0].ratings: 'x' must be a number from 0 to 1"), 1, "a rating that is a word");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}},{\"id\":\"b\",\"ratings\":{\"x\":0,"
+        + "\"y\":1}}]}",
+        "ERR items[1].ratings: rates 'y', which items[0] does not"), 1, "⭐ a dimension the first item does not rate");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0,\"y\":0}},{\"id\":\"b\","
+        + "\"ratings\":{\"x\":0}}]}",
+        "ERR items[1].ratings: has no rating for 'y'"), 1, "⭐ a dimension missing");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}}],\"weights\":{\"z\":1}}",
+        "ERR weights: names 'z', which no item rates"), 1, "a weight for nothing");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0,\"y\":0}}],\"weights\":{\"x\":1}}",
+        "ERR weights: has no weight for 'y'"), 1, "a weight missing");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}}],\"weights\":{\"x\":0}}",
+        "ERR weights: must not all be 0"), 1, "no weight at all");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0}}],\"weights\":{\"x\":-1}}",
+        "ERR weights: 'x' must be a number from 0 to 1000"), 1, "a negative weight");
+    assert_eq(_t_is(a, fp, "{\"items\":[{\"id\":\"a\\u0001b\",\"ratings\":{\"x\":0}},{\"id\":\"a\\u0001b\","
+        + "\"ratings\":{\"x\":0}}]}",
+        "ERR items[1].id: 'a?b' is given twice"), 1, "⭐ a quoted text shows no control byte");
+}
+
+# ---------------------------------------------------------------------------
+# release_readiness
+# ---------------------------------------------------------------------------
+
+fn test_ready() {
+    test_group("arith/ready");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_ready_execute;
+    # 92.5 is 2.5 short of 95, and blocks. 180 is within 200. 2 is 2 past 0, and only warns. 95 is at its min,
+    # and passes: a bound is inclusive. One of four failing blocks, so 2 of 4 pass.
+    assert_eq(_t_is(a, fp,
+        "{\"criteria\":[{\"name\":\"pass rate\",\"value\":92.5,\"min\":95},{\"name\":\"p95 ms\",\"value\":180,"
+        + "\"max\":200},"
+        + "{\"name\":\"open highs\",\"value\":2,\"max\":0,\"blocking\":false},{\"name\":\"coverage\",\"value\":95,"
+        + "\"min\":95,\"max\":100}]}",
+        "{\"ready\":false,\"verdict\":\"blocked\",\"criteria\":4,\"passed\":2,\"failed\":2,\"pass_rate\":0.5,"
+        + "\"blockers\":[{\"name\":\"pass rate\",\"value\":92.5,\"min\":95,\"short_by\":2.5}],"
+        + "\"warnings\":[{\"name\":\"open highs\",\"value\":2,\"max\":0,\"short_by\":2.0}]}"), 1,
+      "⭐ a blocker, a warning, a bound that is met, each value as it came");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":0},{\"name\":\"b\",\"value\":5,"
+        + "\"max\":3,\"blocking\":false}]}",
+        "{\"ready\":true,\"verdict\":\"ready_with_warnings\",\"criteria\":2,\"passed\":1,\"failed\":1,"
+        + "\"pass_rate\":0.5,"
+        + "\"blockers\":[],\"warnings\":[{\"name\":\"b\",\"value\":5,\"max\":3,\"short_by\":2.0}]}"), 1,
+      "⭐ only a warning: ready, with warnings");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\",\"value\":-1.5,\"min\":-2,\"max\":-1}]}",
+        "{\"ready\":true,\"verdict\":\"ready\",\"criteria\":1,\"passed\":1,\"failed\":0,\"pass_rate\":1.0,"
+        + "\"blockers\":[],\"warnings\":[]}"), 1, "all met: ready, and a negative range works");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\","
+        + "\"min\":1}]}", "ERR criteria[0].value: is required"), 1, "no value");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\","
+        + "\"value\":1}]}", "ERR criteria[0]: needs a min, a max or both"), 1,
+      "⭐ no bound");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":3,\"max\":2}]}",
+        "ERR criteria[0].max: must not be below min"), 1, "bounds the wrong way round");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\",\"value\":\"1\",\"min\":0}]}",
+        "ERR criteria[0].value: must be a number from -1e15 to 1e15"), 1, "a value that is text");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":0,\"blocking\":\"no\"}]}",
+        "ERR criteria[0].blocking: must be true or false"), 1, "blocking that is no boolean");
+    assert_eq(_t_is(a, fp, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":0},{\"name\":\"a\",\"value\":1,"
+        + "\"min\":0}]}",
+        "ERR criteria[1].name: 'a' is given twice"), 1, "a name twice");
+    assert_eq(_t_is(a, fp, _t_many(a, "{\"criteria\":[", 101, "{\"name\":\"c", "\",\"value\":1,\"min\":0}", "]}"),
+        "ERR criteria: must hold at most 100 entries"), 1, "past the cap");
+}
+
+# ---------------------------------------------------------------------------
+# defect_risk
+# ---------------------------------------------------------------------------
+
+fn test_defect() {
+    test_group("arith/defect");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_defect_execute;
+    # Changes scale to the most, 10: auth 1.0, ui 0.5, api 0.2. Coverage counts what is untested: 0.5, 0.1, 0.0.
+    # Default weights 3 and 2 of what is given, a sum of 5:
+    #   auth (3 x 1.0 + 2 x 0.5) / 5 = 4.0 / 5 = 0.8;  ui (1.5 + 0.2) / 5 = 0.34;  api (0.6 + 0) / 5 = 0.12.
+    assert_eq(_t_is(a, fp,
+        "{\"components\":[{\"name\":\"ui\",\"changes\":5,\"coverage\":90},{\"name\":\"auth\",\"changes\":10,"
+        + "\"coverage\":50},"
+        + "{\"name\":\"api\",\"changes\":2,\"coverage\":100}]}",
+        "{\"components\":[{\"name\":\"auth\",\"score\":0.8,\"driver\":\"changes\"},{\"name\":\"ui\",\"score\":0.34,"
+        + "\"driver\":\"changes\"},"
+        + "{\"name\":\"api\",\"score\":0.12,\"driver\":\"changes\"}],\"count\":3,\"factors\":{\"changes\":0.6,"
+        + "\"coverage\":0.4}}"), 1,
+      "⭐ scaled, weighted, ranked; the weights answered are those of the factors given");
+    # Weights 1 and 4: auth (1.0 + 4 x 0.5) / 5 = 0.6, driven by coverage's 2.0; ui (0.5 + 4 x 0.1) / 5 = 0.18,
+    # driven by changes' 0.5 over coverage's 0.4.
+    # Every factor 0 scores 0 and has no driver.
+    assert_eq(_t_is(a, fp,
+        "{\"components\":[{\"name\":\"auth\",\"changes\":10,\"coverage\":50},{\"name\":\"ui\",\"changes\":5,"
+        + "\"coverage\":90},"
+        + "{\"name\":\"idle\",\"changes\":0,\"coverage\":100}],\"weights\":{\"changes\":1,\"coverage\":4,\"lines\":9}}",
+        "{\"components\":[{\"name\":\"auth\",\"score\":0.6,\"driver\":\"coverage\"},{\"name\":\"ui\","
+        + "\"score\":0.18,\"driver\":\"changes\"},"
+        + "{\"name\":\"idle\",\"score\":0.0}],\"count\":3,\"factors\":{\"changes\":0.2,\"coverage\":0.8}}"), 1,
+      "⭐ weights of its own, one for a factor not given is set aside, and a zero has no driver");
+    # Defects alone, every one 0: nothing to scale by, so every score is 0.
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"defects\":0},{\"name\":\"b\",\"defects\":0}]}",
+        "{\"components\":[{\"name\":\"a\",\"score\":0.0},{\"name\":\"b\",\"score\":0.0}],\"count\":2,"
+        + "\"factors\":{\"defects\":1.0}}"), 1,
+      "a factor whose largest is 0 divides by nothing");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"changes\":1,\"coverage\":50},{\"name\":\"b\","
+        + "\"changes\":5}]}",
+        "ERR components[1]: has no 'coverage', which others have: give each factor for every component or for none"), 1,
+      "⭐ a factor some give and some do not");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"changes\":1},{\"name\":\"b\",\"lines\":5,"
+        + "\"changes\":2}]}",
+        "ERR components[0]: has no 'lines', which others have: give each factor for every component or for none"), 1,
+      "and named where it is first missing");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\"}]}",
+        "ERR components: must give at least one of changes, complexity, lines, coverage, defects for every "
+        + "component"), 1,
+      "⭐ no factor at all: nothing is assumed");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"coverage\":101}]}",
+        "ERR components[0].coverage: must be a number from 0 to 100"), 1, "coverage past 100");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"changes\":-1}]}",
+        "ERR components[0].changes: must be a number from 0 to 1e12"), 1, "a negative count");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"changes\":1}],\"weights\":{\"churn\":1}}",
+        "ERR weights: names 'churn', which is no factor: the factors are changes, complexity, lines, coverage,"
+        + " defects"), 1,
+      "a weight for no factor");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"changes\":1}],\"weights\":{\"changes\":0}}",
+        "ERR weights: must not weigh every factor given at 0"), 1, "nothing weighed");
+    assert_eq(_t_is(a, fp, "{\"components\":[{\"name\":\"a\",\"changes\":1},{\"name\":\"a\",\"changes\":1}]}",
+        "ERR components[1].name: 'a' is given twice"), 1, "a name twice");
+}
+
+# ---------------------------------------------------------------------------
+# quality_trend
+# ---------------------------------------------------------------------------
+
+fn test_trend() {
+    test_group("arith/trend");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_trend_execute;
+    # pass_rate 90, 88, 85, 83 at x 0..3: mean x 1.5, mean y 86.5; Sxy -12, Sxx 5, slope -2.4. Over the span the
+    # line moves -2.4 x 3 = -7.2, past 5% of 86.5 = 4.325: declining. The line starts at 90.1: fits 90.1, 87.7,
+    # 85.3, 82.9; residuals squared 0.2 of a total 29, so r2 = 1 - 0.2 / 29 = 0.993. stdev sqrt(29 / 3) = 3.10913.
+    # next = 90.1 - 2.4 x 4 = 80.5.
+    # time 100, 101, 99, 100, lower is better: slope -0.2, change -0.6, within 5: flat. r2 1 - 1.8 / 2 = 0.1.
+    # defects 3, 3, 3: no slope, flat, and no r2, as there is nothing to explain.
+    # build_s 60, 50, 40, lower is better: slope -10, change -20: improving.
+    assert_eq(_t_is(a, fp,
+        "{\"series\":[{\"metric\":\"time\",\"values\":[100,101,99,100],\"higher_is_better\":false},"
+        + "{\"metric\":\"pass_rate\",\"values\":[90,88,85,83]},{\"metric\":\"defects\",\"values\":[3,3,3]},"
+        + "{\"metric\":\"build_s\",\"values\":[60,50,40],\"higher_is_better\":false}]}",
+        "{\"series\":[{\"metric\":\"pass_rate\",\"direction\":\"declining\",\"points\":4,\"first\":90.0,"
+        + "\"last\":83.0,\"mean\":86.5,"
+        + "\"min\":83.0,\"max\":90.0,\"stdev\":3.10913,\"slope\":-2.4,\"change\":-7.2,\"tolerance\":4.325,"
+        + "\"r2\":0.993,\"next\":80.5},"
+        + "{\"metric\":\"time\",\"direction\":\"flat\",\"points\":4,\"first\":100.0,\"last\":100.0,\"mean\":100.0,"
+        + "\"min\":99.0,"
+        + "\"max\":101.0,\"stdev\":0.816497,\"slope\":-0.2,\"change\":-0.6,\"tolerance\":5.0,\"r2\":0.1,\"next\":99.5},"
+        + "{\"metric\":\"defects\",\"direction\":\"flat\",\"points\":3,\"first\":3.0,\"last\":3.0,\"mean\":3.0,"
+        + "\"min\":3.0,"
+        + "\"max\":3.0,\"stdev\":0.0,\"slope\":0.0,\"change\":0.0,\"tolerance\":0.15,\"r2\":null,\"next\":3.0},"
+        + "{\"metric\":\"build_s\",\"direction\":\"improving\",\"points\":3,\"first\":60.0,\"last\":40.0,"
+        + "\"mean\":50.0,\"min\":40.0,"
+        + "\"max\":60.0,\"stdev\":10.0,\"slope\":-10.0,\"change\":-20.0,\"tolerance\":2.5,\"r2\":1.0,\"next\":30.0}],"
+        + "\"directions\":{\"declining\":1,\"flat\":2,\"improving\":1}}"), 1,
+      "⭐ fitted, judged against the tolerance, worst first, and lower-is-better turned round");
+    # A tolerance given: 1, 2, 3 moves 2 over the span, within 2: flat.
+    assert_eq(_t_is(a, fp, "{\"series\":[{\"metric\":\"m\",\"values\":[1,2,3],\"tolerance\":2}]}",
+        "{\"series\":[{\"metric\":\"m\",\"direction\":\"flat\",\"points\":3,\"first\":1.0,\"last\":3.0,"
+        + "\"mean\":2.0,\"min\":1.0,"
+        + "\"max\":3.0,\"stdev\":1.0,\"slope\":1.0,\"change\":2.0,\"tolerance\":2.0,\"r2\":1.0,\"next\":4.0}],"
+        + "\"directions\":{\"declining\":0,\"flat\":1,\"improving\":0}}"), 1, "a tolerance of the caller's");
+    assert_eq(_t_is(a, fp, "{\"series\":[{\"metric\":\"m\",\"values\":[1,2]}]}",
+        "ERR series[0].values: must hold at least 3 numbers"), 1, "⭐ two points are no trend");
+    assert_eq(_t_is(a, fp, "{\"series\":[{\"metric\":\"m\",\"values\":[1,\"x\",3]}]}",
+        "ERR series[0].values: must be numbers from -1e15 to 1e15; entry 1 is not"), 1, "a value that is text,"
+      + " by its entry");
+    assert_eq(_t_is(a, fp, "{\"series\":[{\"metric\":\"m\",\"values\":[1,2,3]},{\"metric\":\"m\",\"values\":[1,2,3]}]}",
+        "ERR series[1].metric: 'm' is given twice"), 1, "a metric twice");
+    assert_eq(_t_is(a, fp, "{\"series\":[{\"metric\":\"m\",\"values\":[1,2,3],\"tolerance\":-1}]}",
+        "ERR series[0].tolerance: must be a number from 0 to 1e15"), 1, "a negative tolerance");
+}
+
+# ---------------------------------------------------------------------------
+# test_traceability
+# ---------------------------------------------------------------------------
+
+fn test_trace() {
+    test_group("arith/trace");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_trace_execute;
+    # R1 critical: T1 passed, verified. R2 medium: T2 failed, failing. R3 high: nothing covers it, untested.
+    # R4 low: T4 skipped, unverified. A gap sorts by priority, then failing, untested, unverified: R3 (high),
+    # R2 (medium), R4 (low). T2 also names R9, which does not exist; T3 covers nothing. D1 is caught by T2;
+    # D2 names no test and D4 only one that does not exist, so both are open with no test; D3 is closed.
+    assert_eq(_t_is(a, fp,
+        "{\"requirements\":[{\"id\":\"R1\",\"priority\":\"critical\"},{\"id\":\"R2\"},{\"id\":\"R3\","
+        + "\"priority\":\"high\"},"
+        + "{\"id\":\"R4\",\"priority\":\"low\"}],"
+        + "\"tests\":[{\"id\":\"T1\",\"covers\":[\"R1\"],\"status\":\"passed\"},{\"id\":\"T2\",\"covers\":[\"R2\","
+        + "\"R9\"],\"status\":\"failed\"},"
+        + "{\"id\":\"T3\"},{\"id\":\"T4\",\"covers\":[\"R4\"],\"status\":\"skipped\"}],"
+        + "\"defects\":[{\"id\":\"D1\",\"tests\":[\"T2\"]},{\"id\":\"D2\"},{\"id\":\"D3\",\"open\":false},"
+        + "{\"id\":\"D4\",\"tests\":[\"T9\"]}]}",
+        "{\"requirements\":4,\"covered\":3,\"coverage\":0.75,\"states\":{\"verified\":1,\"failing\":1,"
+        + "\"unverified\":1,\"untested\":1},"
+        + "\"by_priority\":{\"critical\":{\"total\":1,\"covered\":1,\"verified\":1,\"failing\":0},"
+        + "\"high\":{\"total\":1,\"covered\":0,\"verified\":0,\"failing\":0},"
+        + "\"medium\":{\"total\":1,\"covered\":1,\"verified\":0,\"failing\":1},"
+        + "\"low\":{\"total\":1,\"covered\":1,\"verified\":0,\"failing\":0}},"
+        + "\"gaps\":[{\"id\":\"R3\",\"priority\":\"high\",\"state\":\"untested\",\"tests\":0},"
+        + "{\"id\":\"R2\",\"priority\":\"medium\",\"state\":\"failing\",\"tests\":1},"
+        + "{\"id\":\"R4\",\"priority\":\"low\",\"state\":\"unverified\",\"tests\":1}],"
+        + "\"tests\":4,\"tests_covering_nothing\":[\"T3\"],\"unknown_link_count\":2,"
+        + "\"unknown_links\":[{\"from\":\"T2\",\"to\":\"R9\"},{\"from\":\"D4\",\"to\":\"T9\"}],"
+        + "\"defects\":{\"total\":4,\"open\":3,\"open_without_test\":2},\"open_defects_without_test\":[\"D2\","
+        + "\"D4\"]}"), 1,
+      "⭐ each state, the gaps most urgent first, links to nothing, and open defects nothing catches");
+    # One failure among passes is failing: a requirement is verified only when nothing covering it failed.
+    assert_eq(_t_is(a, fp,
+        "{\"requirements\":[{\"id\":\"R1\"}],\"tests\":[{\"id\":\"T1\",\"covers\":[\"R1\"],\"status\":\"passed\"},"
+        + "{\"id\":\"T2\",\"covers\":[\"R1\"],\"status\":\"failed\"}]}",
+        "{\"requirements\":1,\"covered\":1,\"coverage\":1.0,\"states\":{\"verified\":0,\"failing\":1,"
+        + "\"unverified\":0,\"untested\":0},"
+        + "\"by_priority\":{\"critical\":{\"total\":0,\"covered\":0,\"verified\":0,\"failing\":0},"
+        + "\"high\":{\"total\":0,\"covered\":0,\"verified\":0,\"failing\":0},"
+        + "\"medium\":{\"total\":1,\"covered\":1,\"verified\":0,\"failing\":1},"
+        + "\"low\":{\"total\":0,\"covered\":0,\"verified\":0,\"failing\":0}},"
+        + "\"gaps\":[{\"id\":\"R1\",\"priority\":\"medium\",\"state\":\"failing\",\"tests\":2}],\"tests\":2,"
+        + "\"tests_covering_nothing\":[],\"unknown_link_count\":0,\"unknown_links\":[],"
+        + "\"defects\":{\"total\":0,\"open\":0,\"open_without_test\":0},\"open_defects_without_test\":[]}"), 1,
+      "⭐ a pass does not outvote a failure");
+    assert_eq(_t_is(a, fp, "{\"requirements\":[{\"id\":\"R1\"}]}", "ERR tests: is required"), 1, "no tests");
+    assert_eq(_t_is(a, fp, "{\"requirements\":[{\"id\":\"R1\",\"priority\":\"urgent\"}],\"tests\":[{\"id\":\"T\"}]}",
+        "ERR requirements[0].priority: must be one of critical, high, medium, low"), 1, "a priority it does not know");
+    assert_eq(_t_is(a, fp, "{\"requirements\":[{\"id\":\"R1\"}],\"tests\":[{\"id\":\"T\",\"status\":\"ok\"}]}",
+        "ERR tests[0].status: must be one of passed, failed, skipped, not_run"), 1, "a status it does not know");
+    assert_eq(_t_is(a, fp, "{\"requirements\":[{\"id\":\"R1\"}],\"tests\":[{\"id\":\"T\",\"covers\":\"R1\"}]}",
+        "ERR tests[0].covers: must be a list of ids"), 1, "covers that is no list");
+    assert_eq(_t_is(a, fp, _t_many(a, "{\"requirements\":[{\"id\":\"R1\"}],\"tests\":[{\"id\":\"T\","
+          + "\"covers\":[", 65, "\"R", "\"", "]}]}"),
+        "ERR tests[0].covers: must hold at most 64 ids"), 1, "too many links");
+    assert_eq(_t_is(a, fp, "{\"requirements\":[{\"id\":\"R1\"},{\"id\":\"R1\"}],\"tests\":[{\"id\":\"T\"}]}",
+        "ERR requirements[1].id: 'R1' is given twice"), 1, "a requirement twice");
+    assert_eq(_t_is(a, fp, "{\"requirements\":[{\"id\":\"R1\"}],\"tests\":[{\"id\":\"T\"}],"
+        + "\"defects\":[{\"id\":\"D\",\"open\":1}]}",
+        "ERR defects[0].open: must be true or false"), 1, "open that is no boolean");
+}
+
+# ---------------------------------------------------------------------------
+# flaky_tests
+# ---------------------------------------------------------------------------
+
+fn test_flaky() {
+    test_group("arith/flaky");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_flaky_execute;
+    # a: a pass and a fail on r1, flaky by proof, one flip. b: fails every run, failing and not flaky. c: one
+    # flip, to fail: regressed. d: one pass, one skip: stable, one run. e: pass, fail, pass: two flips, flaky.
+    # f: fail, pass: recovered. Flaky by flips, most first: e, then a.
+    assert_eq(_t_is(a, fp,
+        "{\"runs\":[{\"test\":\"a\",\"outcome\":\"pass\",\"revision\":\"r1\"},{\"test\":\"a\",\"outcome\":\"fail\","
+        + "\"revision\":\"r1\"},"
+        + "{\"test\":\"b\",\"outcome\":\"fail\"},{\"test\":\"b\",\"outcome\":\"fail\"},{\"test\":\"b\","
+        + "\"outcome\":\"fail\"},"
+        + "{\"test\":\"c\",\"outcome\":\"pass\"},{\"test\":\"c\",\"outcome\":\"fail\"},"
+        + "{\"test\":\"d\",\"outcome\":\"pass\"},{\"test\":\"d\",\"outcome\":\"skip\"},"
+        + "{\"test\":\"e\",\"outcome\":\"pass\"},{\"test\":\"e\",\"outcome\":\"fail\"},{\"test\":\"e\","
+        + "\"outcome\":\"pass\"},"
+        + "{\"test\":\"f\",\"outcome\":\"fail\"},{\"test\":\"f\",\"outcome\":\"pass\"}]}",
+        "{\"tests\":6,\"runs\":13,\"skips\":1,\"counts\":{\"flaky\":2,\"failing\":1,\"regressed\":1,"
+        + "\"recovered\":1,\"stable\":1},"
+        + "\"flaky\":[{\"test\":\"e\",\"runs\":3,\"fails\":1,\"flips\":2,\"fail_rate\":0.333,\"evidence\":\"flips\"},"
+        + "{\"test\":\"a\",\"runs\":2,\"fails\":1,\"flips\":1,\"fail_rate\":0.5,\"evidence\":\"revision\","
+        + "\"revision\":\"r1\"}],"
+        + "\"failing\":[{\"test\":\"b\",\"runs\":3,\"fails\":3}],\"regressed\":[{\"test\":\"c\",\"runs\":2,"
+        + "\"fails\":1}],"
+        + "\"recovered\":[{\"test\":\"f\",\"runs\":2,\"fails\":1}]}"), 1,
+      "⭐ each class; a test that always fails is failing, not flaky; one revision with both is proof");
+    # Each revision on its own: a pass on r1 and a fail on r2 is one flip, a regression, not flakiness.
+    assert_eq(_t_is(a, fp,
+        "{\"runs\":[{\"test\":\"t\",\"outcome\":\"pass\",\"revision\":\"r1\"},{\"test\":\"t\",\"outcome\":\"fail\","
+        + "\"revision\":\"r2\"}]}",
+        "{\"tests\":1,\"runs\":2,\"skips\":0,\"counts\":{\"flaky\":0,\"failing\":0,\"regressed\":1,\"recovered\":0,"
+        + "\"stable\":0},"
+        + "\"flaky\":[],\"failing\":[],\"regressed\":[{\"test\":\"t\",\"runs\":2,\"fails\":1}],\"recovered\":[]}"), 1,
+      "⭐ two revisions are two codes");
+    # A revision is held per test: x passing and y failing on r1 proves nothing about either. y then
+    # passes on r3, one flip, and recovered.
+    assert_eq(_t_is(a, fp,
+        "{\"runs\":[{\"test\":\"x\",\"outcome\":\"pass\",\"revision\":\"r1\"},{\"test\":\"y\",\"outcome\":\"fail\","
+        + "\"revision\":\"r1\"},"
+        + "{\"test\":\"y\",\"outcome\":\"pass\",\"revision\":\"r3\"}]}",
+        "{\"tests\":2,\"runs\":3,\"skips\":0,\"counts\":{\"flaky\":0,\"failing\":0,\"regressed\":0,\"recovered\":1,"
+        + "\"stable\":1},"
+        + "\"flaky\":[],\"failing\":[],\"regressed\":[],\"recovered\":[{\"test\":\"y\",\"runs\":2,\"fails\":1}]}"), 1,
+      "⭐ two tests on one revision are not one test");
+    # A test only ever skipped has no run, and is not counted.
+    assert_eq(_t_is(a, fp, "{\"runs\":[{\"test\":\"t\",\"outcome\":\"skip\"}]}",
+        "{\"tests\":0,\"runs\":0,\"skips\":1,\"counts\":{\"flaky\":0,\"failing\":0,\"regressed\":0,\"recovered\":0,"
+        + "\"stable\":0},"
+        + "\"flaky\":[],\"failing\":[],\"regressed\":[],\"recovered\":[]}"), 1, "a skip is no run");
+    assert_eq(_t_is(a, fp, "{\"runs\":[{\"test\":\"t\"}]}", "ERR runs[0].outcome: is required"), 1, "no outcome");
+    assert_eq(_t_is(a, fp, "{\"runs\":[{\"test\":\"t\",\"outcome\":\"passed\"}]}",
+        "ERR runs[0].outcome: must be one of pass, fail, skip"), 1, "an outcome it does not know");
+    assert_eq(_t_is(a, fp, _t_many(a, "{\"runs\":[", 2001, "{\"test\":\"t", "\",\"outcome\":\"pass\"}", "]}"),
+        "ERR runs[2000].test: is past the 2000 tests one call takes"), 1, "past the tests a call takes");
+}
+
+# ---------------------------------------------------------------------------
+# test_order
+# ---------------------------------------------------------------------------
+
+fn test_order() {
+    test_group("arith/order");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_order_execute;
+    # ui touches the change and goes first. Then by chance per second: fast 0.2 / 1 = 0.2 before slow 0.5 / 10.
+    # Expected time to the first failure, each test's time weighted by the chance all before it passed:
+    #   as given (slow, fast, ui): 10 + 0.5 x 1 + 0.5 x 0.8 x 5 = 12.5;
+    #   ordered (ui, fast, slow): 5 + 1 x 1 + 0.8 x 10 = 14.
+    # The order is worse on the rates alone: a change makes ui's history no guide, and the answer says both.
+    # The chance anything fails is 1 - 0.5 x 0.8 x 1 = 0.6.
+    assert_eq(_t_is(a, fp,
+        "{\"tests\":[{\"id\":\"slow\",\"fail_rate\":0.5,\"duration\":10},{\"id\":\"fast\",\"fail_rate\":0.2,"
+        + "\"duration\":1},"
+        + "{\"id\":\"ui\",\"duration\":5,\"components\":[\"web\"]}],\"changed\":[\"web\"]}",
+        "{\"order\":[\"ui\",\"fast\",\"slow\"],\"touched\":1,\"unit\":\"seconds\",\"total\":16.0,"
+        + "\"expected_to_first_failure\":{\"given\":12.5,\"ordered\":14.0},\"chance_of_a_failure\":0.6}"), 1,
+      "⭐ touched first, then by chance per second, and both expectations");
+    # No durations: each test counts 1. a 0.1, b 0.5, c 0.5 order b, c (a tie, as given), a.
+    #   given: 1 + 0.9 + 0.9 x 0.5 = 2.35;  ordered: 1 + 0.5 + 0.25 = 1.75.  Chance 1 - 0.9 x 0.25 = 0.775.
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\",\"fail_rate\":0.1},{\"id\":\"b\",\"fail_rate\":0.5},"
+        + "{\"id\":\"c\",\"fail_rate\":0.5}]}",
+        "{\"order\":[\"b\",\"c\",\"a\"],\"touched\":0,\"unit\":\"tests\",\"total\":3.0,"
+        + "\"expected_to_first_failure\":{\"given\":2.35,\"ordered\":1.75},\"chance_of_a_failure\":0.775}"), 1,
+      "⭐ in tests with no durations, and a tie in the order given");
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\",\"duration\":1},{\"id\":\"b\"}]}",
+        "ERR tests[1].duration: is missing here and given elsewhere: give durations for every test or for none"), 1,
+      "⭐ a duration missing after one given");
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\"},{\"id\":\"b\",\"duration\":1}]}",
+        "ERR tests[0].duration: is missing here and given elsewhere: give durations for every test or for none"), 1,
+      "and one given after one missing, named where it is missing");
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\",\"duration\":0}]}",
+        "ERR tests[0].duration: must be a number above 0 and at most 1000000"), 1, "a duration of nothing");
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\",\"fail_rate\":1.2}]}",
+        "ERR tests[0].fail_rate: must be a number from 0 to 1"), 1, "a rate past 1");
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\",\"components\":[1]}]}",
+        "ERR tests[0].components: must be a list of names"), 1, "a component that is no name");
+    assert_eq(_t_is(a, fp, "{\"tests\":[{\"id\":\"a\"}],\"changed\":[\"\"]}",
+        "ERR changed[0]: must not be empty"), 1, "a changed name that is empty");
+}
+
+# ---------------------------------------------------------------------------
+# results_summary
+# ---------------------------------------------------------------------------
+
+fn test_summary() {
+    test_group("arith/summary");
+    var a = arena_allocator_growable(1048576);
+    var fp = &_agnostic_summary_execute;
+    # 1 pass, 3 fails, 1 skip: a pass rate of 1 / 4 over what ran. ui has 2 fails and comes first; api 1; the
+    # uncategorized skip, 0. The findings by severity, critical first, then in the order given.
+    assert_eq(_t_is(a, fp,
+        "{\"results\":[{\"test\":\"t1\",\"outcome\":\"pass\",\"category\":\"api\"},{\"test\":\"t2\","
+        + "\"outcome\":\"fail\",\"category\":\"api\"},"
+        + "{\"test\":\"t3\",\"outcome\":\"fail\",\"category\":\"ui\"},{\"test\":\"t4\",\"outcome\":\"skip\"},"
+        + "{\"test\":\"t5\",\"outcome\":\"fail\",\"category\":\"ui\"}],"
+        + "\"findings\":[{\"title\":\"XSS\",\"severity\":\"high\",\"category\":\"ui\"},{\"title\":\"no CSP\","
+        + "\"severity\":\"critical\"},"
+        + "{\"title\":\"verbose errors\",\"severity\":\"high\"}]}",
+        "{\"results\":{\"total\":5,\"passed\":1,\"failed\":3,\"skipped\":1,\"pass_rate\":0.25},"
+        + "\"categories\":[{\"category\":\"ui\",\"passed\":0,\"failed\":2,\"skipped\":0,\"pass_rate\":0.0,"
+        + "\"findings\":1},"
+        + "{\"category\":\"api\",\"passed\":1,\"failed\":1,\"skipped\":0,\"pass_rate\":0.5,\"findings\":0},"
+        + "{\"category\":\"uncategorized\",\"passed\":0,\"failed\":0,\"skipped\":1,\"pass_rate\":null,\"findings\":2}],"
+        + "\"failed_tests\":[\"t2\",\"t3\",\"t5\"],"
+        + "\"findings\":{\"total\":3,\"critical\":1,\"high\":2,\"medium\":0,\"low\":0,\"info\":0},"
+        + "\"top_findings\":[{\"title\":\"no CSP\",\"severity\":\"critical\"},{\"title\":\"XSS\","
+        + "\"severity\":\"high\",\"category\":\"ui\"},"
+        + "{\"title\":\"verbose errors\",\"severity\":\"high\"}]}"), 1,
+      "⭐ totals, categories by failures, failed tests, and findings most severe first");
+    # Findings alone: no result ran, so no pass rate.
+    assert_eq(_t_is(a, fp, "{\"findings\":[{\"title\":\"x\",\"severity\":\"info\"}]}",
+        "{\"results\":{\"total\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"pass_rate\":null},"
+        + "\"categories\":[{\"category\":\"uncategorized\",\"passed\":0,\"failed\":0,\"skipped\":0,"
+        + "\"pass_rate\":null,\"findings\":1}],"
+        + "\"failed_tests\":[],\"findings\":{\"total\":1,\"critical\":0,\"high\":0,\"medium\":0,\"low\":0,\"info\":1},"
+        + "\"top_findings\":[{\"title\":\"x\",\"severity\":\"info\"}]}"), 1, "⭐ a pass rate of nothing is null, not 0");
+    assert_eq(_t_is(a, fp, "{}", "ERR results: give results, findings or both"), 1, "⭐ nothing to summarise");
+    assert_eq(_t_is(a, fp, "{\"findings\":[{\"title\":\"x\",\"severity\":\"severe\"}]}",
+        "ERR findings[0].severity: must be one of critical, high, medium, low, "
+        + "info"), 1, "a severity it does not know");
+    assert_eq(_t_is(a, fp, "{\"findings\":[{\"title\":\"x\"}]}", "ERR findings[0].severity: is required"), 1,
+      "no severity");
+    assert_eq(_t_is(a, fp, _t_many(a, "{\"results\":[", 201, "{\"test\":\"t\",\"outcome\":\"pass\","
+          + "\"category\":\"c", "\"}", "]}"),
+        "ERR results[200].category: is past the 200 categories one call takes"), 1, "past the categories a call takes");
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "{\"findings\":[{\"severity\":\"low\",\"title\":\"");
+    var i = 0;
+    while (i < 257) { str_builder_putc_a(a, sb, 120); i = i + 1; }
+    str_builder_add_cstr_a(a, sb, "\"}]}");
+    assert_eq(_t_is(a, fp, str_data(str_builder_build_a(a, sb)), "ERR findings[0].title: must be at most 256 bytes"), 1,
+      "a title past its cap");
+}
+
+# ---------------------------------------------------------------------------
+# What the answers hold to, across the batch
+# ---------------------------------------------------------------------------
+
+# A list past what one answer shows is cut, worst first, and says how many it left out.
+fn test_lists_are_capped() {
+    test_group("arith/capped");
+    var a = arena_allocator_growable(1048576);
+    var body = _t_many(a, "{\"items\":[", 60, "{\"id\":\"i", "\",\"ratings\":{\"x\":0.5}}", "]}");
+    var v = bayan_json_v_parse_a(a, _t_call(a, &_agnostic_risk_execute, body));
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_obj_get_by_cstr(v, "items")), AGNOSTIC_TOOL_SHOWN, "⭐ 50 are shown");
+    assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_cstr(v, "items_omitted")), 10,
+      "⭐ and 10 are counted as left out");
+    assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_cstr(v, "count")), 60, "of the 60 scored");
+}
+
+# ⭐ Every call, answered or refused, keeps nothing on the global heap: it builds in its own allocator.
+fn test_nothing_on_the_global_heap() {
+    test_group("arith/heap");
+    var a = arena_allocator_growable(1048576);
+    # Round 0 sets up whatever a first call sets up once; rounds 1 to 3 are measured.
+    var before = 0;
+    var round = 0;
+    while (round < 4) {
+        if (round == 1) { before = alloc_used(); }
+        reset_via(a);
+        _t_call(a, &_agnostic_risk_execute, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":0.5,\"y\":0.1}}],"
+          + "\"weights\":{\"x\":1,\"y\":3}}");
+        _t_call(a, &_agnostic_risk_execute, "{\"items\":[{\"id\":\"a\",\"ratings\":{\"x\":2}}]}");
+        _t_call(a, &_agnostic_ready_execute, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":2},"
+          + "{\"name\":\"b\",\"value\":1,\"max\":0,\"blocking\":false}]}");
+        _t_call(a, &_agnostic_ready_execute, "{\"criteria\":[{\"name\":\"a\",\"value\":1}]}");
+        _t_call(a, &_agnostic_defect_execute, "{\"components\":[{\"name\":\"a\",\"changes\":3,\"coverage\":20},"
+          + "{\"name\":\"b\",\"changes\":1,\"coverage\":70}]}");
+        _t_call(a, &_agnostic_defect_execute, "{\"components\":[{\"name\":\"a\",\"changes\":3},{\"name\":\"b\"}]}");
+        _t_call(a, &_agnostic_trend_execute, "{\"series\":[{\"metric\":\"m\",\"values\":[1,5,2,8,3]}]}");
+        _t_call(a, &_agnostic_trend_execute, "{\"series\":[{\"metric\":\"m\",\"values\":[1]}]}");
+        _t_call(a, &_agnostic_trace_execute, "{\"requirements\":[{\"id\":\"R1\"},{\"id\":\"R2\"}],"
+          + "\"tests\":[{\"id\":\"T\",\"covers\":[\"R1\",\"R7\"],\"status\":\"failed\"}],"
+          + "\"defects\":[{\"id\":\"D\"}]}");
+        _t_call(a, &_agnostic_trace_execute, "{\"requirements\":[{\"id\":\"R1\",\"priority\":\"p0\"}],"
+          + "\"tests\":[{\"id\":\"T\"}]}");
+        _t_call(a, &_agnostic_flaky_execute, "{\"runs\":[{\"test\":\"t\",\"outcome\":\"pass\","
+          + "\"revision\":\"r\"},{\"test\":\"t\",\"outcome\":\"fail\",\"revision\":\"r\"}]}");
+        _t_call(a, &_agnostic_flaky_execute, "{\"runs\":[{\"test\":\"t\",\"outcome\":\"maybe\"}]}");
+        _t_call(a, &_agnostic_order_execute, "{\"tests\":[{\"id\":\"a\",\"fail_rate\":0.3,\"duration\":2,"
+          + "\"components\":[\"x\"]},{\"id\":\"b\",\"duration\":1}],\"changed\":[\"x\"]}");
+        _t_call(a, &_agnostic_order_execute, "{\"tests\":[{\"id\":\"a\",\"duration\":1},{\"id\":\"b\"}]}");
+        _t_call(a, &_agnostic_summary_execute, "{\"results\":[{\"test\":\"t\",\"outcome\":\"fail\"}],"
+          + "\"findings\":[{\"title\":\"f\",\"severity\":\"low\"}]}");
+        _t_call(a, &_agnostic_summary_execute, "{\"results\":[]}");
+        round = round + 1;
+    }
+    assert_eq(alloc_used() - before, 0, "⭐ sixteen calls a round, answered and refused, keep 0 B on the global heap");
+}
+
+# Whether `s` is a tool name every provider takes: `^[a-zA-Z0-9_-]{1,64}$`.
+fn _t_wire_name(s: Str): i64 {
+    if (str_len(s) == 0 || str_len(s) > 64) { return 0; }
+    var i = 0;
+    while (i < str_len(s)) {
+        var c = load8(str_data(s) + i) & 255;
+        var ok = 0;
+        if (c >= 97 && c <= 122) { ok = 1; }
+        if (c >= 65 && c <= 90) { ok = 1; }
+        if (c >= 48 && c <= 57) { ok = 1; }
+        if (c == 95 || c == 45) { ok = 1; }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The eight are in the catalogue under their engine names, each with a schema a model can be sent, and each
+# answers through the registry as it does called directly.
+fn test_registered() {
+    test_group("arith/registered");
+    var a = arena_allocator_growable(1048576);
+    var r = agnosai_tool_registry_new();
+    assert_eq(agnostic_qa_register_arith(r), 8, "eight registered");
+    var names = "risk_scoring release_readiness defect_risk quality_trend test_traceability flaky_tests "
+        + "test_order results_summary";
+    var i = 0;
+    var bad = 0;
+    var arrays = 0;
+    while (i < 8) {
+        var nm = _agnostic_tool_word_at(a, names, i);
+        var t = agnosai_tool_registry_get(r, nm);
+        if (t == 0) { bad = bad + 1; }
+        if (t != 0) {
+            if (_t_wire_name(nm) != 1) { bad = bad + 1; }
+            var def = bayan_json_v_build_a(a, agnosai_tool_definition_a(a, t));
+            if (def == 0) { bad = bad + 1; }
+            if (def != 0 && str_contains_cstr(def, "\"items\":{}") == 1) { arrays = arrays + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "⭐ each is held by its name, a name the engine takes, with a definition that renders");
+    assert_eq(arrays, 8, "and each has a list a provider takes, with its items open");
+    var t2 = agnosai_tool_registry_get(r, str_from_a(a, "release_readiness"));
+    var v = bayan_json_v_parse_a(a, str_from_a(a, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":2}]}"));
+    var input = agnosai_tool_input_from_value_a(a, v);
+    agnosai_tool_input_with_alloc(input, a);
+    var out = agnosai_tool_execute(t2, input);
+    assert_eq(agnosai_tool_output_success(out), 1, "a call through the registry answers");
+    var verdict = bayan_json_v_obj_get_by_cstr(agnosai_tool_output_result(out), "verdict");
+    assert_eq(str_eq_cstr(bayan_json_v_str(verdict), "blocked"), 1,
+      "⭐ and answers what it answers called directly");
+    assert_eq(agnosai_tool_output_effect(out), AGNOSAI_TOOL_EFFECT_COMMITTED, "a call that answered did its work");
+}
+
+fn main() {
+    alloc_init();
+    thread_local_init();
+    test_risk_answer();
+    test_risk_refusals();
+    test_ready();
+    test_defect();
+    test_trend();
+    test_trace();
+    test_flaky();
+    test_order();
+    test_summary();
+    test_lists_are_capped();
+    test_nothing_on_the_global_heap();
+    test_registered();
+    return assert_summary();
+}
+
+var _agnostic_qa_arith_test_exit = main();
+if (_agnostic_qa_arith_test_exit > 0) { _agnostic_qa_arith_test_exit = 1; }
+sys_exit_group(_agnostic_qa_arith_test_exit);

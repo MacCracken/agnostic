@@ -56,6 +56,7 @@ for about 70 KB/s.
 | `AGNOSAI_MODEL_FAST`, `AGNOSAI_MODEL_CAPABLE`, `AGNOSAI_MODEL_PREMIUM` | the gateway's catalog | The model for an agent that names none, by tier. Sent as written. A crew whose agents name no model reads the gateway's catalog, and fails by name when there is neither a catalog nor one of these. |
 | `AGNOSAI_SANDBOX_READ_PATHS`, `AGNOSAI_SANDBOX_WRITE_PATHS` | none | Colon-separated trees a confined tool may read or write, besides the system's own and `/tmp`. Read at start. |
 | `AGNOSTIC_CREW_TIMEOUT_SECS` | `3600` | The ceiling on a crew's wall clock, up to 86400. |
+| `AGNOSTIC_MAX_CONCURRENT_CREWS` | `10` | How many crews the engine runs at once, 1 to 1000. One past it waits `pending`, in the order it came, and its clock starts when it runs. Anything else refuses to start. |
 
 ## Logging and tracing
 

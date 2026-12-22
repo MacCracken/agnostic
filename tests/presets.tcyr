@@ -145,9 +145,10 @@ fn test_tool_manifest() {
     # ⭐ THE M6 CONTRACT, since 0.4.5 (ADR 0040). A preset names only what runs, and a name goes back
     # when its tool is written. An agent told it holds a tool it cannot call writes down what the
     # tool would have said. The 38 are `agnostic_qa_ledger_*`'s, and `tests/tools.tcyr` pins them.
-    assert_eq(agnostic_preset_tool_count(), 2, "two tools across the library");
+    assert_eq(agnostic_preset_tool_count(), 10, "ten tools across the library, since M6's first batch (0.4.6)");
     assert_eq(agnostic_preset_tool_is_named(str_from("LoadTestingTool")), 1, "a load test");
-    assert_eq(agnostic_preset_tool_is_named(str_from("SecurityAssessmentTool")), 1, "and a security audit");
+    assert_eq(agnostic_preset_tool_is_named(str_from("SecurityAssessmentTool")), 1, "a security audit");
+    assert_eq(agnostic_preset_tool_is_named(str_from("RiskScoringTool")), 1, "⭐ and a tool of the first batch, back");
     assert_eq(agnostic_preset_tool_is_named(str_from("RegressionTestingTool")), 0, "⭐ and nothing that is not written");
     assert_eq(agnostic_preset_tool_is_named(str_from("ArtifactManagementTool")), 0, "⭐ nor what exists nowhere");
 
@@ -169,7 +170,7 @@ fn test_tool_manifest() {
         if (str_len(agnostic_preset_tool_at(i)) > 0) { nonempty = nonempty + 1; }
         i = i + 1;
     }
-    assert_eq(nonempty, 2, "every manifest entry is a non-empty name");
+    assert_eq(nonempty, 10, "every manifest entry is a non-empty name");
     assert_eq(agnostic_preset_tool_at(38), 0, "past the end is 0");
 }
 

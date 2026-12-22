@@ -4,6 +4,112 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.6] — 2026-12-22
+
+**Cyrius 6.7.24 and agnosai 2.8.7, and M6's first batch: eight tools that compute from what a call gives them.** A crew's
+agents can now score risks, judge a release against its criteria, rank components by defect risk, fit a trend, trace
+requirements to tests to defects, find flaky tests, order a run, and summarise results, each from data the call carries,
+refusing a call that does not carry it ([ADR 0041](docs/adr/0041-a-qa-tool-computes-from-what-it-is-given.md)). The
+ledger moves from 2 of 38 to 10, and the Crews view shows what a task's tools were given and answered.
+
+⚠ **Behaviour changes, from the move to agnosai 2.8.7.**
+- **A task's `risk: high` is kept and not forwarded,** and the 202 names `risk` in `unforwarded`. agnosai 2.4.0 holds a
+  high-risk task for a reviewer, and agnostic cannot take that decision yet, so forwarded it would wait out the gate, 5
+  minutes, and fail with its output withheld. Through 0.4.5 the engine did nothing with it. Swarm Command sends it for its
+  hardest tasks. Approvals are on the roadmap.
+- **The engine runs at most `AGNOSTIC_MAX_CONCURRENT_CREWS` crews at once, 10 unless set** (agnosai 2.4.1's F5). One past it
+  waits `pending`, in the order it came, and its clock starts when it runs. Through 0.4.5 nothing limited it.
+- **A result names its agent as `agent_key` whenever an agent was given the task,** placeholder, failed and cancelled ones
+  too (agnosai 2.8.5).
+- **A dependent task in a `dag` crew is given each dependency's answer,** up to 32 KiB each, as data (agnosai 2.4.2). Its
+  request is longer, and costs more.
+- **`/events` carries `tool_call_started` and `tool_call_completed`,** two a call, and `crew_completed` a `reason`.
+- **`explain=selection`'s `scorer.unmeasured` is empty:** agnosai 2.7.0 measures personality, 0.5 for every agent here,
+  as agnostic forwards none.
+
+### Added
+
+- **Eight QA tools of agnostic's own** (`src/tools/arith.cyr`, ADR 0041): `risk_scoring`, `release_readiness`,
+  `defect_risk`, `quality_trend`, `test_traceability`, `flaky_tests`, `test_order` and `results_summary`, behind
+  `RiskScoringTool`, `ReleaseReadinessTool`, `DefectPredictionTool`, `QualityTrendAnalysisTool`, `TestTraceabilityTool`,
+  `FlakyTestDetectionTool`, `TestExecutionOptimizerTool` and `DataOrganizationReportingTool`.
+  - Each computes from its arguments only, and a missing or malformed one is refused by its path, as
+    `items[3].ratings: 'schedule' must be a number from 0 to 1`. No sample is ever made up.
+  - `DefectPredictionTool` resolves to `defect_risk`, a heuristic named for what it does: it ranks the components given and
+    predicts no number of defects. A test that always fails is `failing`, not flaky, and a pass and a fail on one revision
+    is what proves flakiness.
+  - Every list is capped and answered worst first, to 50 entries with how many were left out, so an answer fits one
+    result. A call leaves nothing on the global heap.
+- **A task's tool calls in the Crews view:** each tool, how it ended, its effect when not `committed`, the scan's flags, and
+  what it was given and answered, folded under the task; the event feed names each call. Crews 0.2.1.
+- **`AGNOSTIC_MAX_CONCURRENT_CREWS`,** 1 to 1000, default 10. Anything else refuses to start.
+- **`tests/qa_arith.tcyr`:** every answer worked out by hand, every refusal by its words, and the global heap held to 0 B.
+
+### Changed
+
+- **Cyrius 6.7.18 → 6.7.24**, the last of 6.7. Its folds move bayan 1.11.1 → 1.11.7, sandhi 1.13.7 → 1.14.10, sankoch
+  2.8.9 → 2.10.2, sakshi 2.5.10 → 2.7.1, sigil 3.13.15 → 3.14.9 and patra 1.16.6 → 1.17.3. `unicode/utf8` and `sort` join
+  the stdlib list.
+- **agnosai 2.3.7 → 2.8.7,** and sigil 3.13.15 → 3.14.9 through it, with bhava 3.1.3 new. bote, majra, kavach, ai-hwaccel
+  and tyche did not move. No function agnostic calls changed its name or arity.
+- **libro stays 2.11.3,** as it has no release on 6.7.24. It declares patra 1.16.6, so the lock pins that commit while
+  `lib/patra.cyr` holds the fold, 1.17.3 (`docs/architecture/002`). A libro release on 6.7.24 is owed (roadmap, Upstream).
+- **The `quality-*` presets name the eight again,** on the agents that held them at 0.4.4.
+- **`personality` on an agent is refused** as "agnostic does not forward one to the engine yet": the engine models it now.
+
+### Fixed
+
+- **A stored crew whose output is not UTF-8 read as 404** on the new toolchain: bayan 1.11.3 refuses such a string, and the
+  scope check fell back to bayan. Its copy is now read with each such byte as `?`, as agnosai reads its own crew log, and
+  the bytes sent are still the stored ones.
+- **A cancel in agnosai 2.7.2's new window,** after a crew's run has settled and before its state is written, answered as
+  if the engine did not know the crew. It now waits for the state, up to 100 refreshes 5 ms apart, and answers that the
+  crew has finished, with the crew terminal when it does. Found on the Raspberry Pi, where the window is wide enough to
+  land in; `crews/cancel-live` cancels 200 crews as they end.
+- **A crew's traceparent is its own server span,** marked local, where agnosai 2.6.2 read it as another process's.
+- **A comment or a test's word that agnosai's move made untrue:** a cyclic DAG now ends `failed` in the engine, an agent's
+  key is on every result, and the scorer measures personality.
+
+### Performance
+
+- **The new compiler and libraries take a third off:** the median of the 43 benchmark rows is −33% against 0.4.5, on the
+  same machine. `json_build_64k` 1.68 ms → 107 µs, `crews_list_10k` 54.9 → 10.3 ms, `authn_apikey` 99.5 → 25.9 µs,
+  `authn_bearer` 57.3 → 16.3 µs, `audit_open_10k` 235 → 136 ms, `crew_decode_4a_8t` 53.1 → 33.2 µs.
+- **`tools_route` +24%,** 8.0 → 9.9 µs: it lists ten resolved names and eight more engine tools. `rlock_enter_exit` and
+  `rlock_reenter_nested` read +5% and +7%, 42 and 31 ns, and are not claimed.
+- **The binaries shrink:** x86_64 4,554,328 → 2,696,784 B, and aarch64 8,424,528 → 7,149,104 B, both with `CYRIUS_DCE=1`.
+  The 6.7.21 dead-code pass drops dead globals and their literals too.
+- **Resident memory under load is a third lower:** load-test step 8 holds 127 MB at 4,500 crews, against 0.4.5's 197 MB.
+  ⚠ Its growth a crew is no longer steady: 448, 1,196 and 1,682 B over three full runs, where 0.4.5 read 914 B every time.
+  With patra 1.16.6 put back in an experiment, 0.4.6 reads 932 and 914 B, so the spread is the patra 1.17.3 fold's. Step 8's
+  check that memory stops growing passed every time (roadmap, Upstream).
+
+### Verified
+
+- **x86_64, `CYRIUS_DCE=1`:** 43 suites, 4,526 assertions, 0 failed, and 121 JavaScript tests. Coverage 98%, 690 of 702
+  functions, against the gate of 95. `check-clean.sh`, `check-symbols.sh`, `check-skill.py` and the schema check pass, and
+  the boot probe's 96 checks, among them a model calling `risk_scoring` through a gateway and its answer on the task. All 9
+  load-test steps pass: 6,000 crews accepted at 234/s from 16 clients and every one `completed` through the engine's
+  10-at-once queue, 7,500 through a restart, 20,444 reads of crews about to go, and 900 crews calling a tool at once.
+- **A Raspberry Pi 4, natively:** the same 43 suites, 4,525 assertions because `crews_route` asserts once per poll, 0 failed,
+  and the boot probe, on 109 files compared by hash. Load-test steps 1 to 7 and 9 pass on a second run. ⚠ On the first, 19
+  of step 9's 900 tool-calling crews ended `failed`, after steps 1 to 7; step 9 alone then passed four runs of four. Its
+  error was lost with the run's work directory, so the cause is not known (roadmap, Performance).
+- **Real Chromium:** Crews 28 of 28, four of them on a task's tool calls.
+- **An empty dependency cache with no siblings:** `lib sync --full`, `deps --locked`, a clean `git status`, every gate, and the
+  same SHA-256 as this tree's binaries, x86_64 `5a0eb72cdd22ebcd` and aarch64 `67b96e6acb284688`. The ten commit pins match
+  their tags on GitHub. The cyrius 6.7.24 release tarball matches its published digest, its 124 stdlib files are
+  byte-identical to `lib/`, and the toolchain's `SOURCE_COMMIT` is the tag's.
+- **24 mutants, 24 caught:** 20 on the tools' rules, 19 by a named assertion and one by a crash; two on the Crews view; the
+  `risk: high` rule; and the cancel's wait, caught on the Pi in 3 runs of 3 and never on x86, which does not land in the
+  window. One survived the first run, a revision held across tests, and is an assertion now.
+- **0.4.5 rebuilt from its tag, beside it:** 4,554,328 B as recorded, and load-test step 8 at 914 B a crew, as recorded, so
+  the comparisons above are on one machine.
+
+**What this does not show.** No real model called the new tools: the gateway is a script that asks for `risk_scoring` with
+arguments worked out beforehand, and the other seven ran only in the suite. Approvals and the concurrency cap were not driven
+past what the load test does.
+
 ## [0.4.5] — 2026-11-08
 
 **A crew's agents call tools.** agnosai 2.3.7 has a tool loop, and agnostic now hands it a registry, holds each call to the

@@ -179,6 +179,9 @@ of 0 or more), `focus`, `allow_delegation` (a boolean).
   naming it. `GET /api/v1/tools` lists the 38 names of the QA ledger and which have an engine tool behind
   them, the engine's own tools, and `crews_call_tools`. A tool that takes a URL may point only at the host
   of its task's `target`, so a crew with no target points a tool at nothing.
+- Ten of the 38 have a tool: two reach the target, and eight (risk, readiness, defect risk, trends, traceability, flaky
+  tests, test order, results summary) compute from data their call carries and refuse a call without it, so give their
+  task the data. Each result's `tool_calls` says what each call was given and answered.
 - Instead of an agent, an element of `agents` may name a stored definition:
   `{"definition": "<key>"}`, and nothing else beside it. It runs what the definition says when the crew
   is accepted, so a later edit reaches the next crew and not this one. A key nothing is stored under is
@@ -191,8 +194,10 @@ of 0 or more), `focus`, `allow_delegation` (a boolean).
 
 <!-- schema: bodies.task.fields vocabularies.priority vocabularies.risk vocabularies.complexity -->
 **Task**: `description` is required. Optional: `expected_output`, `priority` (`background`, `low`,
-`normal`, `high`, `critical`), `risk` (`low`, `medium`, `high`), `dependencies` (indices into
-`tasks`, at most 64, never itself, no cycles, `dag` only; it runs a task after the tasks it depends on).
+`normal`, `high`, `critical`), `risk` (`low`, `medium`, `high`; `high` is kept and named in
+`unforwarded`, as it asks for a reviewer's approval this server cannot take yet), `dependencies` (indices into
+`tasks`, at most 64, never itself, no cycles, `dag` only; it runs a task after the tasks it depends on, and
+the task is given each dependency's answer).
 Hints for choosing its agent: `required_tools` (an array of tool names, at most 64, each of which must
 have something behind it), `complexity`
 (`low`, `medium`, `high`), `domain` (compared with each agent's, ignoring case) and `gpu_required`
@@ -367,8 +372,8 @@ curl -sS "$AGNOSTIC_URL/api/v1/crews/$CREW" -H "Authorization: Bearer $AGNOSTIC_
 - `GET /api/v1/crews/{id}/plan?explain=selection` also says why each task got its agent. Each task
   gains `selection`: `winner` (`index`, `agent_key`), `candidate_count`, and `candidates`, best
   first, each with its `total` and five `scores` (`tool_coverage`, `complexity`, `gpu`, `domain`,
-  `personality`). The answer gains `scorer` (the five `weights`, and the factors it cannot measure
-  yet) and `candidate_limit`, how many candidates each task lists: a large crew lists fewer, never
+  `personality`). The answer gains `scorer` (the five `weights`, and `unmeasured`, the factors it
+  cannot measure: none since 0.4.6) and `candidate_limit`, how many candidates each task lists: a large crew lists fewer, never
   fewer than the winner. Add `&task=N` (a task's `index`) to explain one task over the whole roster.
   `explain` other than `selection`, or `task` without it, is a 422.
 
@@ -382,8 +387,8 @@ curl -sS "$AGNOSTIC_URL/api/v1/crews/$CREW" -H "Authorization: Bearer $AGNOSTIC_
   call failed. An `interrupted` crew reports nothing, though its finished tasks may have spent money.
 - Each result's `usage` has `model`, `provider`, the token counts, `cost_micro_usd` when the gateway
   priced the call, and `duration_ms`.
-- A result the model answered names its agent as `agent_key`, the same name the plan's
-  `selection.winner` uses. A placeholder, failed or cancelled task has none.
+- A result names its agent as `agent_key`, the same name the plan's `selection.winner` uses, as long
+  as an agent was given the task.
 
 ## 9. List and cancel
 

@@ -588,17 +588,35 @@ fn test_stored_bytes() {
           _t_url(agnostic_crew_row_get(or, AGNOSTIC_CR_CREW_ID), ""), "", 0)), HTTP_OK,
       "a document from before 0.1.9 has no scope, and is the default scope's");
 
-    # What the engine reported is stored as it came, and bayan reads what the strict walk refuses.
+    # What the engine reported is stored as it came. A tool's answer need not be UTF-8, which the strict
+    # walk refuses and bayan, since 1.11.3, does too: the parse reads each such byte as `?`.
     var text = "{\"output\":\"xZy\",\"scope\":\"_\"}";
     var raw = alloc_via(a, strlen(text));
     memcpy(raw, text, strlen(text));
     store8(raw + 12, 255);
     var bad = str_new_a(a, raw, strlen(text));
     assert_eq(agnostic_json_kind(bad), AGNOSTIC_JSON_MALFORMED, "the strict walk refuses a byte that is not UTF-8");
+    assert_eq(bayan_json_v_parse_buf_a(a, raw, strlen(text)), 0, "and so does bayan");
     var br = _t_stored(a, 5, "_", AGNOSTIC_CREW_COMPLETED, 1700000000000, bad);
+    var bg = _t_req(a, AGNOSTIC_METHOD_GET, _t_url(agnostic_crew_row_get(br, AGNOSTIC_CR_CREW_ID), ""), "", 0);
+    assert_eq(agnostic_response_status(bg), HTTP_OK, "⭐ and that crew stays readable, through the parse");
+    assert_eq(str_eq(agnostic_response_body(bg), bad), 1, "⭐ its stored bytes are what is sent, not the parse's copy");
+    var theirs = "{\"output\":\"xZy\",\"scope\":\"acme\"}";
+    var raw2 = alloc_via(a, strlen(theirs));
+    memcpy(raw2, theirs, strlen(theirs));
+    store8(raw2 + 12, 255);
+    var tr = _t_stored(a, 1006, "acme", AGNOSTIC_CREW_COMPLETED, 1700000000000, str_new_a(a, raw2, strlen(theirs)));
     assert_eq(agnostic_response_status(_t_req(a, AGNOSTIC_METHOD_GET,
-          _t_url(agnostic_crew_row_get(br, AGNOSTIC_CR_CREW_ID), ""), "", 0)), HTTP_OK,
-      "⭐ and that crew stays readable, through the parse");
+          _t_url(agnostic_crew_row_get(tr, AGNOSTIC_CR_CREW_ID), ""), "", 0)), HTTP_NOT_FOUND,
+      "⭐ and the parse still reads whose it is: acme's is not `_`'s");
+    var trunc = "{\"output\":\"xZ\",\"scope\":\"_\"}";
+    var raw3 = alloc_via(a, strlen(trunc));
+    memcpy(raw3, trunc, strlen(trunc));
+    store8(raw3 + 12, 226);
+    var cut = _t_stored(a, 1007, "_", AGNOSTIC_CREW_COMPLETED, 1700000000000, str_new_a(a, raw3, strlen(trunc)));
+    assert_eq(agnostic_response_status(_t_req(a, AGNOSTIC_METHOD_GET,
+          _t_url(agnostic_crew_row_get(cut, AGNOSTIC_CR_CREW_ID), ""), "", 0)), HTTP_OK,
+      "a character cut short before the closing quote is a `?` too, and the quote stays one");
 
     var broken = _t_stored(a, 6, "_", AGNOSTIC_CREW_COMPLETED, 1700000000000, str_from("{\"status\":"));
     assert_eq(agnostic_response_status(_t_req(a, AGNOSTIC_METHOD_GET,
