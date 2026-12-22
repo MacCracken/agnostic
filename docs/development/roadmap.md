@@ -486,8 +486,10 @@ Each is fixed at its source and reaches agnostic by a re-pin. Filings are in eac
   SHA-NI on x86_64. Since 0.4.4 a Pi hashes all six pages at each start, about 290 ms of its 530 ms (ADR 0039), and
   every token and audit entry goes through the same path. To file with sigil.
 - [ ] → **patra**: a page slab per thread that writes, and nothing gives it back when a thread ends. A thread that
-  writes once keeps ~18 KB for good, so agnostic's tool journal goes through one writer thread (ADR 0040). To file with
-  patra.
+  writes once keeps ~18 KB for good, so agnostic's tool journal goes through one writer thread (ADR 0040). Filed with
+  patra (`2026-12-21-agnostic-thread-keeps-slab-and-scratch-after-exit.md`, with a repro): its SQL scratch stays too, about
+  37 KiB resident a thread under 1.17.3 and 28 KiB under 1.16.6. The ask is a release a thread calls before it exits; once
+  patra has it, the journal can write from the task's own thread again.
 - [ ] → **patra**: its database and WAL files are created 0644 (`lib/patra.cyr:404`, `:1379`). agnostic
   sets the database to 0600 at mount and uses no transaction, so no WAL exists today.
 - [ ] → **sandhi**, through agnosai: an exporter batch still leaves ~480 B, and an inference call
@@ -518,8 +520,8 @@ Each is fixed at its source and reaches agnostic by a re-pin. Filings are in eac
   composite one on (`scope`, `submitted`), ends it. Filed with patra.
 - [ ] → **patra**: with 1.17.3, the 6.7.24 fold, load-test step 8's resident growth a crew varies from run to run: 448,
   1,196 and 1,682 B over three full runs of 0.4.6, where 0.4.5 read 914 B in each, and 0.4.6 with patra 1.16.6 put back
-  read 932 and 914 B (2026-12-21). Step 8's check that memory stops growing passed every time, so it is no leak. Find
-  what 1.17.3 holds that 1.16.6 did not, then file it with patra.
+  read 932 and 914 B (2026-12-21). Step 8's check that memory stops growing passed every time, so it is no leak. Filed
+  with patra (`2026-12-21-agnostic-resident-growth-varies-under-1.17.3.md`), with its per-thread page slab the first suspect.
 - [ ] → **libro**: a release on cyrius 6.7.24, with patra 1.17.3 and sigil 3.14.9. libro 2.11.3 declares patra 1.16.6, so
   `cyrius.lock` pins 1.16.6's commit while `lib/patra.cyr` holds the 6.7.24 fold, 1.17.3 (`cyrius deps` keeps the stdlib
   leaf): the lock names bytes `lib/` does not hold (`docs/architecture/002`). Re-pin `[deps.libro]` once it is tagged.
