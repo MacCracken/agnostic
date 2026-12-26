@@ -257,6 +257,40 @@ fn test_parse_gpu_tools() {
     assert_eq(agnostic_config_parse_gpu_tools(str_from("1")), 0 - 1, "a number too");
 }
 
+# How many connections one address may hold at once (0.4.7), which sandhi enforces.
+fn test_peer_conns() {
+    test_group("config/peer-conns");
+    assert_eq(agnostic_config_peer_conns(0), 0, "a null block holds no address to a number of connections");
+    var pc = agnostic_config_from_env();
+    assert_eq(agnostic_config_peer_conns(pc), 0, "nor does one with nothing set");
+    store64(pc + AGNOSTIC_CFG_PEER_CONNS, 0 - 1);
+    assert_eq(agnostic_config_invalid(pc), 1, "⭐ a refused number of connections stops the server");
+    store64(pc + AGNOSTIC_CFG_PEER_CONNS, 4);
+    assert_eq(agnostic_config_invalid(pc), 0, "and one in range does not");
+    assert_eq(agnostic_config_peer_conns(pc), 4, "and reads back");
+    var no = 0 - 1;
+    assert_eq(agnostic_config_parse_peer_conns(str_from("0")), 0, "0 is no limit");
+    assert_eq(agnostic_config_parse_peer_conns(str_from("1")), 1, "one connection is a limit");
+    assert_eq(agnostic_config_parse_peer_conns(str_from("65535")), 65535, "⭐ up to 65535");
+    assert_eq(agnostic_config_parse_peer_conns(str_from("65536")), no, "⭐ and no further");
+    assert_eq(agnostic_config_parse_peer_conns(str_from("many")), no, "nor is a word a number");
+    assert_eq(agnostic_config_parse_peer_conns(str_from("")), no, "nor is nothing");
+}
+
+# What a caller's `traceparent` is worth (0.4.7). agnosai parses the word, and one it does not know
+# stops the server: an operator sets this to trust callers less.
+fn test_otel_inbound() {
+    test_group("config/otel-inbound");
+    assert_eq(agnostic_config_otel_inbound(0), AGNOSAI_INBOUND_HONOUR, "a null block honours it");
+    var ic = agnostic_config_from_env();
+    assert_eq(agnostic_config_otel_inbound(ic), AGNOSAI_INBOUND_HONOUR, "so does one with nothing set");
+    store64(ic + AGNOSTIC_CFG_OTEL_INBOUND, agnosai_telemetry_inbound_parse("restrat"));
+    assert_eq(agnostic_config_invalid(ic), 1, "⭐ a word that is none of the three stops the server");
+    store64(ic + AGNOSTIC_CFG_OTEL_INBOUND, agnosai_telemetry_inbound_parse("restart"));
+    assert_eq(agnostic_config_invalid(ic), 0, "and one of them does not");
+    assert_eq(agnostic_config_otel_inbound(ic), AGNOSAI_INBOUND_RESTART, "and reads back");
+}
+
 # How many crews the engine runs at once (0.4.6): agnosai 2.4.1 enforces it, so 0 would run none.
 fn test_parse_max_crews() {
     test_group("config/max-crews");
@@ -278,6 +312,8 @@ fn test_parse_max_crews() {
 fn main() {
     alloc_init();
     test_parse_max_crews();
+    test_peer_conns();
+    test_otel_inbound();
     test_parse_target_hosts();
     test_parse_gpu_tools();
     test_parse_auth();

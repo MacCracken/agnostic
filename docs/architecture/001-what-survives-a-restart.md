@@ -22,10 +22,10 @@ file (`AGNOSTIC_AUDIT_PATH`). Everything else is in memory and is gone.
 | Audit chain | Its own patra file, verified at open | Survives. The next entry links to the last stored one (since 0.1.13; see below). The 1,024-entry read ring is re-seeded from the file ([ADR 0011](../adr/0011-audit-entries-are-read-from-a-bounded-copy.md)). |
 | Crew that was completed, failed or cancelled | `agnostic_crews` (the outcome) and `agnostic_crew_index` (its listing row) | Survives. `GET /crews/{id}` serves the stored document verbatim, and the crew is listed. |
 | Crew that was pending, running or `unknown` at the stop | `agnostic_crew_inflight`, a row with no status; `agnostic_crew_partial`, the outputs of its tasks the model had finished (0.1.15) | Becomes **`interrupted`** at the next mount, before the server listens. It keeps its name, scope, engine mode, process, target, `tasks_submitted` and `submitted_at`, and since 0.1.15 the results of the tasks the model had finished answering ([ADR 0019](../adr/0019-an-interrupted-crew-keeps-what-its-finished-tasks-answered.md)). It loses the other tasks, its usage, cost, `started_at`, events and plan. |
-| Crew that ended in the engine but had not been latched yet (the collector's 200 ms window) | `agnostic_crew_inflight` | **`interrupted`**. Its results are lost. |
+| Crew that ended in the engine but had not been latched yet (it ended after the collector's last look, which comes every 200 ms and later while it writes) | `agnostic_crew_inflight` | **`interrupted`**. Its results are lost. |
 | Cancelled crew whose running tasks had not reported yet | `agnostic_crews` (cancelled, written when the cancel latched) | Stays **cancelled**. The results those tasks would have brought are lost ([ADR 0012](../adr/0012-a-cancelled-crew-keeps-its-finished-results.md)). |
 | Crew that finished, whose outcome is waiting in the write backlog (0.2.2, [ADR 0022](../adr/0022-a-finished-crew-leaves-the-engines-registry.md)) | `agnostic_crew_inflight`; the outcome is in memory | After a crash, **`interrupted`**, and its results are lost. A graceful stop writes the backlog first, so it survives that. |
-| Crew whose outcome write failed (disk full, I/O error) | `agnostic_crew_inflight`, still there | **`interrupted`**. |
+| Crew whose outcome write failed (disk full, I/O error) | `agnostic_crew_inflight`, still there, and perhaps `agnostic_crews` | **`interrupted`**, unless the row got in and only the sync after it failed, which patra answers as an error too. Then it keeps its outcome, and this start lists it, without its times, tokens and cost. Until then `GET /crews/{id}` answers it, and the listing leaves it out once the ledger has let it go. |
 | Crew whose in-flight write failed at submit | Nowhere | **404**, as every interrupted crew answered before 0.1.13. Logged at ERROR when it happened. |
 | Event ring, plan, ledger timings | Memory (the ledger) | Gone. `/events` and `/plan` answer 404 for any crew from before the restart, while `GET /crews/{id}` answers from disk, and cancel answers 409 from disk: the crew has finished (0.1.15). |
 | `Idempotency-Key`s | Memory (the ledger) | Gone. A retry with the same key starts a new crew ([ADR 0008](../adr/0008-crews-belong-to-the-submitting-tenant.md)). |
@@ -101,3 +101,8 @@ A 0.1.12 binary opened on a database that 0.1.13 has written:
 - still answers `GET /crews/{id}` for an interrupted crew, from the stored document.
 
 When 0.1.13 or later starts again, its sweep finishes any rows left behind.
+
+**A database that 0.4.7 has opened stays readable to 0.4.6 and to nothing older.** 0.4.7 adds a named
+index to `agnostic_crew_index` at its first start, and patra before 1.17.0, which 0.4.5 and older are
+built with, refuses a file that has one (`invalid magic`), so the server does not start. Going back
+that far needs a copy of the database from before the upgrade. The audit file is not changed.

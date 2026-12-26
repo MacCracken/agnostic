@@ -5,7 +5,7 @@ WHAT IT GUARDS. A suite runs one thread with no store contention, so it cannot s
 does at 200 crews a second. The first version of ADR 0022's fix passed every suite and lost most of
 its crews under this load, and only a real server with concurrent clients showed it.
 
-Eight steps, the first four of which have lost crews before:
+Nine steps, the first four of which have lost crews before:
 
   1. a burst from `--clients` clients, past the engine's registry of 1,000, none of it polled;
   2. every crew read back, while the outcome writes are still behind;
@@ -36,6 +36,7 @@ Usage: scripts/load-test.py [binary] [--crews 6000] [--clients 16] [--port 18732
 """
 import argparse
 import collections
+import ctypes
 import http.client
 import json
 import os
@@ -68,7 +69,12 @@ def request(port, method, path, body=None):
         conn.close()
 
 
-def start(binary, work, port, log_name, db="load", **extra):
+def no_huge_pages():
+    """In the child, before it runs the server: hold it to small pages (PR_SET_THP_DISABLE)."""
+    ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
+
+
+def start(binary, work, port, log_name, db="load", before=None, **extra):
     env = dict(
         os.environ,
         AGNOSTIC_ADDR="127.0.0.1",
@@ -79,16 +85,23 @@ def start(binary, work, port, log_name, db="load", **extra):
         **extra,
     )
     log = open(os.path.join(work, log_name), "wb")
-    server = subprocess.Popen([binary], env=env, stdout=log, stderr=subprocess.STDOUT)
+    server = subprocess.Popen([binary], env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=before)
+    listening(server, port, "server")
+    return server
+
+
+def listening(process, port, what):
+    """Wait until `process` takes connections on `port`, or end the test: nothing is sent before."""
     for _ in range(600):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-            return server
+            return
         except OSError:
-            if server.poll() is not None:
-                sys.exit(f"load-test: the server exited {server.returncode} before it listened")
+            if process.poll() is not None:
+                sys.exit(f"load-test: the {what} exited {process.returncode} before it listened")
             time.sleep(0.05)
-    sys.exit("load-test: the server did not listen within 30 s")
+    process.kill()
+    sys.exit(f"load-test: the {what} did not listen within 30 s")
 
 
 def burst(port, total, clients, follow=False):
@@ -507,7 +520,10 @@ def release_race(port, total, clients, pid):
 
 
 def step_eight(args, work, bad):
-    server = start(args.binary, work, args.port, "release.log", db="release")
+    # ⚠ Without huge pages. Where the kernel hands them out unasked it backs a heap 2 MB at a time, when
+    # it chooses to, and one server read 45 to 2,149 B a crew over four runs, the last a failure. Without
+    # them nine runs read 223 to 1,429.
+    server = start(args.binary, work, args.port, "release.log", db="release", before=no_huge_pages)
     try:
         # Long enough for the pool to settle: a Raspberry Pi 4 still reads 2.8 KB a crew at 5,000.
         total = max(args.crews, 9000)
@@ -550,7 +566,8 @@ def tool_fault(n, text):
     """What is wrong with crew `n`'s document, or None."""
     doc = json.loads(text)
     if doc.get("status") != "completed":
-        return f"tooled-{n} ended {doc.get('status')}"
+        said = [r.get("error") or r.get("output") for r in doc.get("results", [])]
+        return f"tooled-{n} ended {doc.get('status')}: {said}"
     calls = doc["results"][0].get("tool_calls", [])
     if len(calls) != 1 or calls[0].get("tool") != "echo" or calls[0].get("effect") != "committed":
         return f"tooled-{n} called {calls}"
@@ -563,12 +580,15 @@ def step_nine(args, work, bad):
     gateway_port = args.port + 7
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-gateway.py")
     gateway = subprocess.Popen([sys.executable, script, str(gateway_port)])
+    # ⚠ Before a crew asks it anything. Python can take longer to start than agnostic does, and every
+    # crew sent in between ended `failed` on a refused connection (0.4.7).
+    listening(gateway, gateway_port, "gateway")
     server = start(args.binary, work, args.port, "tools.log", db="tools",
                    AGNOSTIC_LLM_URL=f"http://127.0.0.1:{gateway_port}")
     try:
-        # Under the ledger's 1024, as this many are in flight at once: a crew past it while still
-        # running reads `unknown` by design.
-        total = min(args.crews, 900)
+        # Past the ledger's 1024, as most of these are in flight at once: a crew still running must
+        # not leave it (0.4.7).
+        total = min(args.crews, 1200)
         known, lock, taken = {}, threading.Lock(), [0]
 
         def client():

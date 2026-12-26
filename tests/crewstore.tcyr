@@ -10,8 +10,10 @@
 # the start-up sweep, and every outcome write clears the row it discharges.
 include "src/app.cyr"
 include "tests/support/tmp.cyr"   # scratch paths under $TMPDIR (0.1.15)
+include "tests/support/storefail.cyr"
 
 var _T_CREWDB = _tt_tmp_path("crewstore-suite");
+var _T_CREWAUDIT = _tt_tmp_path("crewstore-suite-audit");
 
 fn _t_open() {
     agnostic_store_close();
@@ -632,6 +634,120 @@ fn test_a_lost_listing_row_keeps_what_repairs_it() {
     assert_eq(agnostic_crews_inflight_count(), 1, "⭐ and the in-flight row stays, for the repair");
 }
 
+# patra changes the rows before the sync that may fail, so an outcome whose write failed may be in the
+# file (0.4.7). The answer is still 0 and the in-flight row stays, and the next start reads the
+# outcome that is there, lists it, and does not call the crew interrupted.
+fn test_an_outcome_whose_sync_failed() {
+    test_group("crewstore/failed-sync");
+    _t_open();
+    var a = arena_allocator(1048576);
+    var name = "0a0a0a0a-1111-4222-8333-555555555555";
+    var id = str_from(name);
+    var scope = str_from("_");
+    agnostic_crews_mark_inflight(id, scope, str_from("n"), 1759000000000, 1, str_from("live"),
+      str_from("sequential"), 0);
+    var row = _t_row(a, name, "_");
+    agnostic_crew_row_set(row, AGNOSTIC_CR_STATUS, AGNOSTIC_CREW_COMPLETED);
+    _tf_syncs_fail(1, 0);
+    var r = agnostic_crews_save_row(row, str_from("{\"status\":\"completed\"}"));
+    _tf_syncs_fail(0, 0);
+    assert_eq(r, 0, "a write that failed is not one that landed");
+    assert_neq(agnostic_crews_doc_a(a, id), 0, "precondition: the file has the outcome");
+    assert_eq(agnostic_crews_inflight_count(), 1, "⭐ and the in-flight row stays");
+    _t_reopen();
+    assert_eq(agnostic_crews_interrupt_inflight(), 0, "⭐ the next start interrupts nothing");
+    var d = _t_doc(a, name);
+    assert_neq(d, 0, "the outcome is still there");
+    if (d == 0) { return 0; }
+    assert_eq(str_eq_cstr(agnostic_req_str(d, AGNOSTIC_JK_STATUS), "completed"), 1, "as it was written");
+    var rows = agnostic_crews_index_page_a(a, scope, 0 - 1, 0 - 1, 0);
+    assert_eq(vec_len(rows), 1, "⭐ and the crew is listed");
+    assert_eq(agnostic_crews_inflight_count(), 0, "with nothing left to repair");
+
+    # A cancelled crew's results arrive, and the rewrite's sync fails: the outcome may have them, and
+    # nothing writes the listing's usage again.
+    var cname = "0a0a0a0a-1111-4222-8333-666666666666";
+    var crow = _t_row(a, cname, "acme");
+    agnostic_crew_row_set(crow, AGNOSTIC_CR_STATUS, AGNOSTIC_CREW_CANCELLED);
+    agnostic_crew_row_set(crow, AGNOSTIC_CR_TOKENS, 0 - 1);
+    agnostic_crew_row_set(crow, AGNOSTIC_CR_COST, 0 - 1);
+    assert_eq(agnostic_crews_save_row(crow, str_from("{\"status\":\"cancelled\"}")), 1, "a cancelled crew is stored");
+    agnostic_crew_row_set(crow, AGNOSTIC_CR_TOKENS, 120);
+    agnostic_crew_row_set(crow, AGNOSTIC_CR_COST, 7);
+    _tf_syncs_fail(1, 0);
+    r = agnostic_crews_resave_row(crow, str_from("{\"status\":\"cancelled\",\"results\":[1]}"));
+    _tf_syncs_fail(0, 0);
+    assert_eq(r, 0, "its rewrite fails");
+    assert_eq(str_contains(agnostic_crews_doc_a(a, str_from(cname)), str_from("results")), 1,
+      "precondition: the file has the results");
+    rows = agnostic_crews_index_page_a(a, str_from("acme"), 0 - 1, 0 - 1, 0);
+    assert_eq(vec_len(rows), 1, "it is listed once");
+    assert_eq(agnostic_crew_row_get(vec_get(rows, 0), AGNOSTIC_CR_TOKENS), 120, "⭐ with the tokens it used");
+    assert_eq(agnostic_crew_row_get(vec_get(rows, 0), AGNOSTIC_CR_COST), 7, "and what they cost");
+}
+
+# How many `crew.interrupted` entries the trail's newest 16 hold for crew `id`.
+fn _t_audited(a, id) {
+    var entries = agnostic_audit_entries_a(a, agnostic_audit_next_index(), 16);
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(entries)) {
+        var e = vec_get(entries, i);
+        if (str_eq_cstr(agnostic_audit_read_get(e, AGNOSTIC_AR_ACTION), "crew.interrupted") == 1
+          && str_contains(agnostic_audit_read_get(e, AGNOSTIC_AR_DETAILS), str_from(id)) == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# The two writes that carry a crew across a restart, each with a sync that fails (0.4.7): the mark at
+# submit, and the outcome the next start writes from it. The row is in the file both times, so the crew
+# answers `interrupted`, and the trail says so once.
+fn test_a_crew_whose_mark_or_interruption_was_not_synced() {
+    test_group("crewstore/inflight-failed-sync");
+    _t_open();
+    sys_unlink(_T_CREWAUDIT);
+    assert_eq(agnostic_audit_open(str_from(_T_CREWAUDIT)), 1, "precondition: a trail is open");
+    var a = arena_allocator(1048576);
+    var id = "0a0a0a0a-1111-4222-8333-777777777777";
+    _tf_syncs_fail(1, 0);
+    var r = agnostic_crews_mark_inflight(str_from(id), str_from("_"), str_from("n"), 1759000000000, 1,
+      str_from("live"), str_from("sequential"), 0);
+    _tf_syncs_fail(0, 0);
+    assert_eq(r, 0, "a mark whose sync failed is not one that landed");
+    assert_eq(agnostic_crews_inflight_count(), 1, "precondition: the file has the row");
+
+    _t_reopen();
+    _tf_syncs_fail(1, 0);
+    r = agnostic_crews_interrupt_inflight();
+    _tf_syncs_fail(0, 0);
+    var d = _t_doc(a, id);
+    assert_neq(d, 0, "⭐ the next start does not lose the crew, though its own write fails too");
+    if (d == 0) { return 0; }
+    assert_eq(str_eq_cstr(agnostic_req_str(d, AGNOSTIC_JK_STATUS), "interrupted"), 1, "it is interrupted");
+    assert_eq(r, 1, "⭐ and counted");
+    assert_eq(_t_audited(a, id), 1, "⭐ and in the trail");
+    assert_eq(agnostic_crews_inflight_count(), 1, "its in-flight row stays, for the listing");
+
+    _t_reopen();
+    assert_eq(agnostic_crews_interrupt_inflight(), 0, "the start after that writes no outcome");
+    assert_eq(_t_audited(a, id), 1, "and no second entry");
+    assert_eq(vec_len(agnostic_crews_index_page_a(a, str_from("_"), 0 - 1, 0 - 1, 0)), 1, "it lists the crew");
+    assert_eq(agnostic_crews_inflight_count(), 0, "with nothing left to repair");
+
+    # An interruption that did not land at all is neither counted nor in the trail.
+    var lost = "0a0a0a0a-1111-4222-8333-888888888888";
+    agnostic_crews_mark_inflight(str_from(lost), str_from("_"), str_from("n"), 1759000000001, 1,
+      str_from("live"), str_from("sequential"), 0);
+    agnostic_store_lock();
+    patra_exec(agnostic_store_db(), "DROP TABLE agnostic_crews");
+    agnostic_store_unlock();
+    assert_eq(agnostic_crews_interrupt_inflight(), 0, "⭐ an outcome the file does not hold is not counted");
+    assert_eq(_t_audited(a, lost), 0, "nor in the trail");
+    assert_eq(agnostic_crews_inflight_count(), 1, "and its in-flight row stays for the next start");
+    agnostic_audit_close();
+}
+
 fn test_no_database_is_not_a_silent_success() {
     test_group("crewstore/no-db");
 
@@ -693,10 +809,13 @@ fn main() {
     test_a_long_name_is_stored();
     test_the_sweep_interrupts_a_long_named_crew();
     test_a_lost_listing_row_keeps_what_repairs_it();
+    test_an_outcome_whose_sync_failed();
+    test_a_crew_whose_mark_or_interruption_was_not_synced();
     test_no_database_is_not_a_silent_success();
     agnostic_store_close();
     test_patra_init_leaves_the_log_level_alone();
     _tt_unlink_store(_T_CREWDB);
+    _tt_unlink_store(_T_CREWAUDIT);
     return assert_summary();
 }
 

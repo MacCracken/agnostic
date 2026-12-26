@@ -180,6 +180,8 @@ fn _agnostic_idn_busy_a(a): i64 {
       str_from_a(a, "too many attempts; retry later"));
 }
 
+# A 500, saying `what`. ⚠ A write the store answered with an error may be stored all the same
+# (`src/engine/store.cyr`), so `what` says "may" for one.
 fn _agnostic_idn_failed_a(a, what): i64 {
     return agnostic_response_error_a(a, HTTP_INTERNAL, str_from_a(a, what));
 }
@@ -410,7 +412,7 @@ fn agnostic_route_auth_password_a(a, body: Str, ctx): i64 {
     if (rc == AGNOSTIC_USER_MISSING) { return _agnostic_idn_user_missing_a(a); }
     if (rc != AGNOSTIC_USER_OK) {
         if (agnostic_argon_shed_count() != shed) { return _agnostic_idn_busy_a(a); }
-        return _agnostic_idn_failed_a(a, "could not set the password");
+        return _agnostic_idn_failed_a(a, "the password may not be stored; set it again");
     }
     _agnostic_idn_audit(a, SEV_WARNING, "auth.password.changed", "uid", agnostic_id_hex_a(a, uid), p);
 
@@ -455,6 +457,10 @@ fn agnostic_route_auth_key_create_a(a, body: Str, ctx): i64 {
           str_from_a(a, "this user holds as many API keys as it can; revoke one first"));
     }
     var raw = agnostic_apikey_issue_a(a, uid, label);
+    # The value is not handed over: the row it would match may be gone after a crash.
+    if (raw < 0) {
+        return _agnostic_idn_failed_a(a, "the key may be stored, and its value is lost; revoke it if it is listed");
+    }
     if (raw == 0) { return _agnostic_idn_failed_a(a, "could not issue an API key"); }
     var id = agnostic_id_hex_a(a, agnostic_apikey_id(raw));
     _agnostic_idn_audit(a, SEV_INFO, "apikey.issue", "key", id, p);
@@ -469,10 +475,13 @@ fn agnostic_route_auth_key_create_a(a, body: Str, ctx): i64 {
 }
 
 # Revoke `owner`'s key `id` and answer: shared by the two routes that do it.
+#
+# ⚠ **A write that failed is a 500, never the 404 it was until 0.4.7.** "Not found" is what a caller
+# reads as done, and the key may still work.
 fn _agnostic_idn_revoke_a(a, p, owner, id: Str): i64 {
-    if (agnostic_apikey_revoke_id(owner, agnostic_id_parse(id)) == 0) {
-        return _agnostic_idn_key_missing_a(a);
-    }
+    var rc = agnostic_apikey_revoke_id(owner, agnostic_id_parse(id));
+    if (rc == 0) { return _agnostic_idn_key_missing_a(a); }
+    if (rc < 0) { return _agnostic_idn_failed_a(a, "the key may still work; revoke it again if it is listed"); }
     _agnostic_idn_audit(a, SEV_WARNING, "apikey.revoke", "key", id, p);
     return _agnostic_idn_done_a(a, "id", id, "revoked");
 }
@@ -562,6 +571,8 @@ fn agnostic_route_user_create_a(a, body: Str, ctx): i64 {
     }
     var shed = agnostic_argon_shed_count();
     var uid = agnostic_users_create_a(a, email, password, role, tenant);
+    # Before the address is looked up again: the user found would be the one this just wrote.
+    if (uid < 0) { return _agnostic_idn_failed_a(a, "the user may not be stored; list the users to see"); }
     if (uid == 0) {
         if (agnostic_argon_shed_count() != shed) { return _agnostic_idn_busy_a(a); }
         # Two creates of one address can both pass the check above; the store's refuses one.
@@ -605,7 +616,7 @@ fn agnostic_route_user_update_a(a, id: Str, body: Str, ctx): i64 {
     var rc = agnostic_users_set_role(uid, role);
     if (rc == AGNOSTIC_USER_LAST_SUPER) { return _agnostic_idn_last_super_a(a); }
     if (rc == AGNOSTIC_USER_MISSING) { return _agnostic_idn_user_missing_a(a); }
-    if (rc != AGNOSTIC_USER_OK) { return _agnostic_idn_failed_a(a, "could not store the role"); }
+    if (rc != AGNOSTIC_USER_OK) { return _agnostic_idn_failed_a(a, "the role may not be stored; read the user again"); }
     _agnostic_idn_audit(a, SEV_WARNING, "user.role", "uid", id, p);
     return _agnostic_idn_one_a(a, HTTP_OK, "user", _agnostic_idn_user_a(a, agnostic_users_get_a(a, uid)));
 }
@@ -620,7 +631,7 @@ fn agnostic_route_user_delete_a(a, id: Str, ctx): i64 {
     var rc = agnostic_users_delete(agnostic_user_row_uid(row));
     if (rc == AGNOSTIC_USER_LAST_SUPER) { return _agnostic_idn_last_super_a(a); }
     if (rc == AGNOSTIC_USER_MISSING) { return _agnostic_idn_user_missing_a(a); }
-    if (rc != AGNOSTIC_USER_OK) { return _agnostic_idn_failed_a(a, "could not delete the user"); }
+    if (rc != AGNOSTIC_USER_OK) { return _agnostic_idn_failed_a(a, "the user may not be deleted; read it again"); }
     _agnostic_idn_audit(a, SEV_WARNING, "user.delete", "uid", id, p);
     return _agnostic_idn_done_a(a, "id", id, "deleted");
 }
@@ -647,7 +658,7 @@ fn agnostic_route_user_password_a(a, id: Str, body: Str, ctx): i64 {
     if (rc == AGNOSTIC_USER_MISSING) { return _agnostic_idn_user_missing_a(a); }
     if (rc != AGNOSTIC_USER_OK) {
         if (agnostic_argon_shed_count() != shed) { return _agnostic_idn_busy_a(a); }
-        return _agnostic_idn_failed_a(a, "could not set the password");
+        return _agnostic_idn_failed_a(a, "the password may not be stored; set it again");
     }
     _agnostic_idn_audit(a, SEV_WARNING, "user.password", "uid", id, p);
     return _agnostic_idn_done_a(a, "id", id, "changed");
@@ -700,7 +711,10 @@ fn agnostic_route_tenant_create_a(a, body: Str, ctx): i64 {
     var rate = _agnostic_idn_limit_a(a, v, "rate_limit");
     var crews = _agnostic_idn_limit_a(a, v, "max_crews");
     if (rate == 0 - 2 || crews == 0 - 2) { return _agnostic_idn_bad_limit_a(a); }
-    if (agnostic_tenant_create_a(a, key, name) == 0) {
+    var tid = agnostic_tenant_create_a(a, key, name);
+    # Before the key is looked up: the tenant found would be the one this just wrote.
+    if (tid < 0) { return _agnostic_idn_failed_a(a, "the tenant may not be stored; read it again"); }
+    if (tid == 0) {
         if (agnostic_tenant_find_a(a, key) != 0) {
             return agnostic_response_error_a(a, AGNOSTIC_HTTP_CONFLICT,
               str_from_a(a, "a tenant with this key already exists"));
@@ -708,7 +722,7 @@ fn agnostic_route_tenant_create_a(a, body: Str, ctx): i64 {
         return _agnostic_idn_failed_a(a, "could not store the tenant");
     }
     if ((rate > 0 || crews > 0) && agnostic_tenant_update_a(a, key, 0, rate, crews) == 0) {
-        return _agnostic_idn_failed_a(a, "could not store the tenant's limits");
+        return _agnostic_idn_failed_a(a, "the tenant's limits may not be stored; read it again");
     }
     _agnostic_idn_audit(a, SEV_INFO, "tenant.create", "tenant", key, p);
     return _agnostic_idn_one_a(a, AGNOSTIC_HTTP_CREATED, "tenant",
@@ -734,7 +748,7 @@ fn agnostic_route_tenant_update_a(a, key: Str, body: Str, ctx): i64 {
     if (rate == 0 - 2 || crews == 0 - 2) { return _agnostic_idn_bad_limit_a(a); }
     if (agnostic_tenant_get_a(a, key) == 0) { return _agnostic_idn_tenant_missing_a(a); }
     if (agnostic_tenant_update_a(a, key, name, rate, crews) == 0) {
-        return _agnostic_idn_failed_a(a, "could not store the tenant");
+        return _agnostic_idn_failed_a(a, "the change may not be stored; read the tenant again");
     }
     _agnostic_idn_audit(a, SEV_INFO, "tenant.update", "tenant", key, p);
     return _agnostic_idn_one_a(a, HTTP_OK, "tenant", _agnostic_idn_tenant_a(a, agnostic_tenant_get_a(a, key)));
@@ -759,7 +773,7 @@ fn agnostic_route_tenant_delete_a(a, key: Str, ctx): i64 {
         return agnostic_response_error_a(a, AGNOSTIC_HTTP_CONFLICT,
           str_from_a(a, "this tenant still has users"));
     }
-    if (rc != AGNOSTIC_TENANT_OK) { return _agnostic_idn_failed_a(a, "could not delete the tenant"); }
+    if (rc != AGNOSTIC_TENANT_OK) { return _agnostic_idn_failed_a(a, "the tenant may not be deleted; read it again"); }
     _agnostic_idn_audit(a, SEV_WARNING, "tenant.delete", "tenant", key, p);
     return _agnostic_idn_done_a(a, "key", key, "deleted");
 }

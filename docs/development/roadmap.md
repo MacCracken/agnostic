@@ -189,12 +189,15 @@ computes from its input or measures its target. Missing input is an error, never
    `agnosai_tool_output_err_a`. A result is cut at 32 KiB, so answer in summaries with the worst items first.
 3. A tool that reaches a URL calls `agnosai_tool_target_refused(input, url)` first. It runs on a task's thread, and reaches
    no store: patra leaves a page slab on every thread that writes (ADR 0040).
-4. Register it in `agnostic_qa_catalog_init`, add its row to `agnostic_qa_tools_init` (an entry is a claim that it does the
+4. Say what it touches: `agnosai_tool_with_outside_text(t, 0)` for one whose answer cannot hold text from outside, and
+   `agnosai_tool_with_changes(t, 0)` for one that only reads. A tool that says nothing is taken to do both, and a call to it
+   after a task has read outside text is logged. ⚠ A fetch of a URL the model chooses sends.
+5. Register it in `agnostic_qa_catalog_init`, add its row to `agnostic_qa_tools_init` (an entry is a claim that it does the
    job), and put its name back on the agents that held it: `git show 0.4.4:src/presets/quality-<x>.json`. A suite that
    includes `src/engine/tools.cyr` on its own includes the batch's file too (`tests/crew_request.tcyr`).
-5. Move the pins: `tests/tools.tcyr` (resolved and unresolved), `tests/presets.tcyr` (the distinct names),
+6. Move the pins: `tests/tools.tcyr` (resolved and unresolved), `tests/presets.tcyr` (the distinct names),
    `tests/crew_body.tcyr` (the numbers on the wire), and this file's and `state.md`'s count.
-6. Prove it: answers worked out by hand or by another program, every refusal, the allocation bound, and mutants of each rule
+7. Prove it: answers worked out by hand or by another program, every refusal, the allocation bound, and mutants of each rule
    (`tests/qa_arith.tcyr` is the shape). Give `scripts/fake-gateway.py`'s `ARGS` the tool's arguments for the boot probe's
    real call. Test in a growable arena, as the loop's are. An API change regenerates the schema, and a new response shape
    updates `skills/agnostic/SKILL.md`.
@@ -235,8 +238,8 @@ computes from its input or measures its target. Missing input is an error, never
   so no new transport is needed.
 - [ ] **Do not build on Sampling, Roots or Logging.** All three are deprecated in 2026-07-28,
   with a 12-month removal window.
-- [ ] **A2A v1.0.x**, with signed Agent Cards. agnosai's callback POST is still unsent (agnosai
-  F8).
+- [ ] **A2A v1.0.x**, with signed Agent Cards. agnosai has had both since 2.6.0. Since 2.9.0 it also sends a
+  delegation's answer to the `callback_url` in its body (`agnosai_serve_dispatch_callback`), a host its sender chooses.
 
 **Both MCP shapes stand (D5), on their own merit.** The original justification was preserving
 SecureYeoman's live client; that is gone (see below), but the decision is unchanged — JSON-RPC is
@@ -305,14 +308,14 @@ Until the structured result lands, a report can show only status, time, cost and
 JSON only).
 
 - [ ] **The PDF form, on `bayan_pdf_*`.** bayan handles accented text and tables, the two things that
-  stopped the mneme attempt (probed and rendered 2026-11-05). What it lacks is filed with bayan (see
-  *Upstream*). If that has not landed when M8 starts, agnostic does the following:
-  - reads `bayan_pdf_doc_error_count` before it writes, because a run the writer refuses disappears
-    from a file that reports success;
-  - breaks a long token itself, because `bayan_pdf_wrap` lets a URL or a hash run off the page;
-  - writes its own flow and table layer;
-  - encodes with `PDF_WINANSI_SUBSTITUTE` and says on the first page how many characters were replaced.
-    A report is never refused for its text, and its HTML form keeps every character.
+  stopped the mneme attempt (probed and rendered 2026-11-05). **What it lacked then it has since 1.11.2,** and cyrius 6.7.24
+  folds 1.11.7 (probed 2026-12-24, built with this repo's sources): a write with a refused character in it answers -1, a long URL breaks at the
+  column's width (`bayan_pdf_wrap_fit`), a TrueType font given as bytes is embedded, and `bayan_pdf_flow_*` and
+  `bayan_pdf_table_*` lay out paragraphs, headings and tables over pages. What is left is agnostic's:
+  - `bayan-pdf` in the manifest's `stdlib` list: PDF is a module of its own since bayan 1.11.6;
+  - which font a report embeds, as it goes into the binary and brings its licence;
+  - `bayan_pdf_set_substitute` for what the font lacks, with the count on the first page. A report is never refused for its
+    text, and its HTML form keeps every character.
 
 **Why not mneme** (2026-08-20, still true):
 
@@ -333,8 +336,8 @@ one from user-supplied text, so keep `agnostic_key_is_valid` narrow for that rea
 2026-08-21).
 
 ⚠ **What reports add to the store must fit patra's limits.** It shares the one patra handle
-(`src/engine/store.cyr`): at most 63 tables, one index each (column 0 auto-indexed when it is
-`COL_INT`), per-write fsync by default, and a single writer.
+(`src/engine/store.cyr`): at most 63 tables, one unnamed index each (column 0 auto-indexed when it is
+`COL_INT`) and seven named ones, per-write fsync by default, and a single writer.
 
 ### M9 — WebGUI
 
@@ -413,127 +416,70 @@ to remove.
 
 ### Audit chain
 
-- [ ] **The audit route serves only the newest 1024 entries** (ADR 0011). A ranged, allocator-aware
-  read in libro would let it page the whole trail. Recorded in libro's roadmap ("Ideas",
-  2026-10-03), not slotted until a deployment needs more than the newest 1024 entries.
+- [ ] **The audit route serves only the newest 1024 entries** (ADR 0011). libro has the read that pages the whole trail since
+  2.14.0, `patrastore_load_page_a`, so nothing upstream is in the way (checked 2026-12-24). What is left is agnostic's: a
+  cursor on the route, and either libro's order index (see *Decisions awaiting the user*) or a page that reads the whole
+  table. Not slotted until a deployment needs more than the newest 1024 entries.
+- [ ] **A change kept though its sync failed is not on the trail** (measured 2026-12-25, and so in 0.4.6). patra answers such a
+  write with an error and keeps the row (`src/engine/store.cyr`). The route answers 500, "may not be stored", before it writes
+  its entry, and a role, a revoked key or a new tenant holds from then on with nothing on the trail. It is so for all 18 changes
+  that `src/routes/identity.cyr`, `definitions.cyr`, `plugins.cyr` and `plugindata.cyr` record, and for `agnostic admin
+  reset-password`. Repeating the request is recorded where it writes again, as a role or another user's password does. Where
+  nothing is left to do it answers 409, 404 or `changed: false`, and is not. What is left: ask the store whether the row
+  changed, as an audit append does for its own entry since 0.4.7, or record the attempt as one whose outcome is not known.
 
 ### Memory
 
-- [ ] **An audited request keeps libro's entry on the global heap** (~250 B per audit record,
-  measured at 0.1.15 by `tests/request_alloc.tcyr`'s `_t_libro_record_cost`). Every other byte a
-  request path kept is in the request's arena — dispatch's since 0.1.15, the serve adapter's since
-  0.1.16, a refused crew or definition body's since 0.1.17 — and `request_alloc` and `server_span`
-  hold them to 0.
-  `chain_append` builds an entry (struct, timestamp, hash, algorithm Strs) per append; a streaming
-  chain keeps only its hash. libro 2.9.0's `chain_append_nokeep` reuses one scratch entry but
-  returns only the head hash, and agnostic needs the entry to store it (`patrastore_append`) and
-  to copy it into the kept ring. The ask, for libro: an append that builds its entry in a caller's
-  allocator, or a `nokeep` that hands back the scratch entry for the duration of the call. Then
-  re-pin and drop `_t_libro_record_cost`'s allowance. Filed with libro.
-- The outbound calls' remaining bytes (an exporter batch, an inference call) are in sandhi's
-  dispatch path; see "Upstream".
 - [ ] **Under sustained load the outcome writes fall behind**, by about 200 crews a second against 86
   here (ADR 0022). A graceful stop drains the backlog, and a crash loses it to `interrupted`. Nothing
   bounds it but the load. If a deployment meets this, batching several outcomes per fsync is the next
   step; BATCH mode as it stands loses the outcome-before-delete ordering (see Performance).
-- [ ] **Audit open holds the whole trail** (`src/engine/audit.cyr:251`): 589 B and ~16 µs per entry, so
-  100,000 entries take 1.4 s and 59 MB for life. Needs a streaming verify read from libro, beside the
-  ranged read already recorded.
 
 ### Telemetry
 
 - [ ] **OTel variables not read** (ADR 0018): `OTEL_SDK_DISABLED` and the sampler variables
   (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`). Add them only with a deployment that needs
   them.
-- [ ] → **agnosai**: an operator switch to restart an untrusted inbound trace (agnosai's ADR 023
-  follow-up). Until then a `-00` traceparent switches off span export for the sender's own crews
-  (ADR 0018).
 
 ### Performance
 
 - [ ] **On the Raspberry Pi, load-test step 9 failed once** (0.4.6, 2026-12-21): 19 of 900 tool-calling crews ended `failed`
-  after steps 1 to 7. Step 9 alone passed four runs of four and the whole sequence passed once more. The script removes its
-  work directory, so the error went with it: keep the directory and print a failed crew's `error` when a step fails, then
-  run the sequence on the Pi until it shows again.
-- [ ] **A burst past the ledger's 1024 crews in flight** reads `unknown` for the crews it pushes out. By design, but a real
-  gateway keeps a crew in flight far longer than a placeholder does, so one burst reaches it (found by load-test step 9).
+  after steps 1 to 7. The step sent its first crews before its gateway was listening, and on x86_64 that alone failed 141 of 900
+  in one run and three runs of three on a busy machine. It waits for the gateway since 0.4.7, and prints a failed crew's
+  `error`. Not run on the Pi since: one whole run there closes this, or shows the error.
 
 From the audit's performance review, at 10,000 crews.
 
 - ⛔ **Measured, and not to do:** a transaction around a finished crew's writes (31.5 ms against
   11.5 ms autocommit), BATCH mode for them (7.4 ms, but it loses outcome-before-delete ordering on a
   power cut), and reusing prepared statements (22 µs against 50 µs, single-threaded only:
-  `audit.cyr:88` records a process-killing fault from that shape).
+  `src/engine/audit.cyr`'s header records a process-killing fault from that shape).
 
 ## Upstream — owed by sibling repos
 
 Each is fixed at its source and reaches agnostic by a re-pin. Filings are in each repo's
 `docs/development/issues/`.
 
-- [ ] → **bayan**: what M8's PDF form needs (`2026-11-05-pdf-writer-gaps-for-a-qa-report.md`): refused
-  text disappearing from a file that reports success, a long token running off the page, embedded
-  fonts, a replacement mark a reader can see, and a flow and table layer. bayan reaches agnostic through
-  the cyrius stdlib snapshot, so a fix arrives with a pin move.
-- [ ] → **cyrius**: `_arena_grow` keeps a chunk per slightly larger allocation (`lib/alloc.cyr`). A need
-  over the chunk size gets a chunk of its own in front of the next, and a chunk too small for what comes
-  next is not looked at again, so needs that keep rising each keep one. agnostic keeps its chunks at
-  least the body cap (ADR 0021), which covers bodies and not responses over 1 MiB. Filed with cyrius.
-- [ ] → **sandhi**: one connection holds one worker while it is read (audit S2). A per-peer connection
-  cap is what closes it, since `AGNOSTIC_REQUEST_MS` only shortens it. `AGNOSTIC_IDLE_MS` also has no
-  effect on that wait: `_sandhi_server_wait_request` polls until the deadline, so a shorter idle
-  limit is ignored. Accepted sockets have no `SO_SNDTIMEO` either.
 - [ ] → **sigil**: SHA-256 runs in software on a Raspberry Pi 4 at about 2.2 MB/s, against about 330 MB/s with
   SHA-NI on x86_64. Since 0.4.4 a Pi hashes all six pages at each start, about 290 ms of its 530 ms (ADR 0039), and
-  every token and audit entry goes through the same path. To file with sigil.
+  every token and audit entry goes through the same path. That was sigil 3.13.15. 3.14.1 made the software path 4.6 times
+  faster on x86_64, by its changelog, and agnostic has it since 0.4.6. Not measured on the Pi since. A Pi 4 has no SHA-2
+  instructions, so software is all it can have.
 - [ ] → **patra**: a page slab per thread that writes, and nothing gives it back when a thread ends. A thread that
   writes once keeps ~18 KB for good, so agnostic's tool journal goes through one writer thread (ADR 0040). Filed with
   patra (`2026-12-21-agnostic-thread-keeps-slab-and-scratch-after-exit.md`, with a repro): its SQL scratch stays too, about
-  37 KiB resident a thread under 1.17.3 and 28 KiB under 1.16.6. The ask is a release a thread calls before it exits; once
-  patra has it, the journal can write from the task's own thread again.
-- [ ] → **patra**: its database and WAL files are created 0644 (`lib/patra.cyr:404`, `:1379`). agnostic
-  sets the database to 0600 at mount and uses no transaction, so no WAL exists today.
-- [ ] → **sandhi**, through agnosai: an exporter batch still leaves ~480 B, and an inference call
-  ~2.6 KB including the reply it keeps, on the global bump in sandhi's dispatch path (16 B is the
-  stdlib's `sockaddr_in`). Filed with sandhi (CHANGELOG 0.1.14, Known).
-- [ ] → **patra**: an over-length STR *query literal* is clamped (found by CNAME-255, 2026-10-04).
-  `row_write_str` and `_str_hash64` (`lib/patra.cyr:2128`, `:2180`, 1.16.6) cut a literal over 255 bytes to
-  its 255-byte prefix. So a `WHERE` on a STR column given a longer literal hashes and compares as
-  that prefix. On a write, patra refuses an over-length value (`PATRA_ERR_ROWSZ`), so the two
-  paths disagree.
-  - Not reachable in agnostic today. Every STR it queries is capped below 255 bytes at the door:
-    tenant keys at 64, settings at 64 and 255, and crew ids are UUIDs.
-  - Fix direction: an upstream patra release that refuses an over-length literal the way it
-    refuses an over-length value. Fix it at source; do not wrap it here. Then re-pin. Filed with patra.
-- [ ] → **patra**: an INSERT whose page write fails reports success (found 2026-10-07, reading
-  patra for 0.1.15's audit fix). `tbl_insert` (`lib/patra.cyr:4989`, 1.16.6) calls `page_write`
-  three times and ignores each result, though `page_write` answers `PATRA_ERR_IO` or a WAL refusal;
-  it returns `PATRA_OK`, and `_exec_insert` then commits the header. So a full disk or an I/O error
-  loses the row while the caller is told it was stored. For agnostic: a crew outcome, a definition
-  or a plugin document is reported saved and is not; an audit entry is counted appended, the chain's
-  head moves to it, and the next start reports the trail `altered` at the entry after it.
-  - Not reachable in a suite here (it needs an I/O error on write). Fix at source: propagate each
-    `page_write` result out of `tbl_insert` (and check the other callers that ignore it), then
-    re-pin through a cyrius fold. Filed with patra.
-- [ ] → **patra**: reading the newest rows of a key reads every row of that key. `GET /crews` asks for
-  one page since 0.2.3 and patra still scans and sorts the tenant's history first: 55 ms a request at
-  10,000 crews, under the store lock, and it grows with the history. A second index on a table, or a
-  composite one on (`scope`, `submitted`), ends it. Filed with patra.
-- [ ] → **patra**: with 1.17.3, the 6.7.24 fold, load-test step 8's resident growth a crew varies from run to run: 448,
-  1,196 and 1,682 B over three full runs of 0.4.6, where 0.4.5 read 914 B in each, and 0.4.6 with patra 1.16.6 put back
-  read 932 and 914 B (2026-12-21). Step 8's check that memory stops growing passed every time, so it is no leak. Filed
-  with patra (`2026-12-21-agnostic-resident-growth-varies-under-1.17.3.md`), with its per-thread page slab the first suspect.
-- [ ] → **libro**: a release on cyrius 6.7.24, with patra 1.17.3 and sigil 3.14.9. libro 2.11.3 declares patra 1.16.6, so
-  `cyrius.lock` pins 1.16.6's commit while `lib/patra.cyr` holds the 6.7.24 fold, 1.17.3 (`cyrius deps` keeps the stdlib
-  leaf): the lock names bytes `lib/` does not hold (`docs/architecture/002`). Re-pin `[deps.libro]` once it is tagged.
-- [ ] → **agnosai**: an `_a` form of `agnosai_team_member_new`. Without one, `src/engine/team.cyr` builds
+  37 KiB resident a thread under 1.17.3 and 28 KiB under 1.16.6. **patra 1.17.4 answers it** with `patra_thread_release`, which a
+  thread calls before it ends. It is not in cyrius 6.7.24's fold (1.17.3), and it is in 6.8.2's (1.17.6), so it comes with the
+  next move of the pin. The journal can write from the task's own thread again then.
+- [ ] → **agnosai**: an `_a` form of `agnosai_team_member_new` (none in 2.9.1). Without one, `src/engine/team.cyr` builds
   the record from its enum offsets, so that a team crew keeps nothing on the global heap (ADR 0037).
 - [ ] → **bote**, through agnosai's tool registry (F1): the client half of MCP, so a crew's agents
   can call tools on external MCP servers. bote is the ecosystem's MCP layer (Settled decisions,
-  2026-10-07). At 3.3.16 it is the server half — dispatch, six transports, sessions — plus a
+  2026-10-07). At 3.9.0 it is the server half — dispatch, six transports, sessions — plus a
   `HostRegistry` of permitted external hosts behind an SSRF guard, whose entries can already
   declare a `tools/call` capability. Nothing in it sends `initialize`, `tools/list` or `tools/call`
-  to another server yet (checked 2026-10-07). Recorded in agnosai's roadmap (*C*, bote); not
-  filed with bote yet.
+  to another server yet (checked 2026-12-25). agnosai filed it with bote on 2026-11-07, where it is open: an MCP client is
+  among bote's non-goals, and its maintainer has the choice.
 
 ## Decisions awaiting the user
 
@@ -556,6 +502,16 @@ QA tools, so striking one is a change to that.
   checked at load since 2.3.5, where wasmtime is installed. Open: which of those it takes, who may upload (SUPER, as a
   plugin switch is?), whether a tool survives a restart, and how a tenant's tool is kept from another's. Neither tier
   isolates the network. *Recommended: WASM only, by SUPER, stored, and per deployment first.*
+
+- **libro's order index on the audit trail** (`patrastore_create_order_index`, 2.15.0). A start reads the trail in order, and
+  without the index libro holds a reference a row while it sorts them: 52 MB for the length of a start at 21,000 entries,
+  given back before the server listens. With it that is 13 MB at 20,000, by libro's figures, a page of the newest 50 takes 0.17 ms
+  and not 56, and in exchange an append takes 35 µs and not 22 and a verify is slower. It copies the store once, about a second
+  for 20,000 entries, and no agnostic up to 0.4.6 opens a store that has it. *Recommended: take it with the route's paging, or
+  when a deployment's trail makes a start's memory matter.*
+- **A limit on one address's connections, on by default.** `AGNOSTIC_MAX_CONNS_PER_PEER` (0.4.7) is off unless set, because
+  behind a proxy or a NAT every client is one address, and half the workers would then be the whole server's share.
+  *Recommended: leave it off, as the deployment guide puts a proxy in front.*
 
 ## Later — recorded, not scheduled
 
@@ -733,8 +689,9 @@ own section below.
 - **2026-11-05 — A release records its benchmarks before its tag** (CLAUDE.md, Process step 7). A step
   after the tag waited on someone coming back to it, and 3 of 22 tagged versions had rows. A row now
   lands in the release commit, so its commit column names the parent with `-dirty` and its version
-  column identifies it. CI's `bench-results.txt` stays each tag's own snapshot, from a runner the local
-  trail cannot be compared with.
+  column identifies it. The release workflow's `bench-results.txt` is each tag's own snapshot, from a runner
+  the local trail cannot be compared with. ⚠ Only since 0.4.7: every release before it attached "no benchmarks
+  yet", because the step looked for a `benches/` folder.
 - **2026-11-05 — An API change updates the schema and the skill in the same change** (CLAUDE.md, Process
   step 5). The clause covers prose, which no tool can see. `scripts/check-skill.py` now fails on a route
   no skill names, because 10 of 27 routes were unnamed and nothing noticed; a route the server gains
@@ -749,8 +706,7 @@ own section below.
   the boot probe's and the load test's.
 - **2026-11-05 — Reports have a PDF form in 1.0, on bayan**, replacing the 2026-08-20 decision. bayan
   handles accents and tables. It cannot show text outside WinAnsi, so `✓`, `→` and non-Latin text need
-  fonts it cannot embed yet. That and the other gaps are filed with bayan, and M8 says what agnostic does
-  if they have not landed.
+  fonts it could not embed then. That and the other gaps closed in bayan 1.11.2, and M8 says what is left.
 
 - **2026-11-06 — A GPU route, and no fleet route until there is a fleet.** Nothing in agnosai outside
   `src/fleet/` calls its schedulers or registry, and agnostic is one process on one database, so a fleet

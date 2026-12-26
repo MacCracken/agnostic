@@ -11,8 +11,11 @@
 #   4. A team becomes agents before the crew body is decoded, from what is known or from its role, and
 #      never reads another tenant's (ADR 0037).
 #   5. A recommendation names only what the library holds, for words and not for parts of words.
+#   6. A write the store answered with an error is a 500, and what is served after it is what the file
+#      holds (0.4.7).
 include "src/app.cyr"
 include "tests/support/tmp.cyr"
+include "tests/support/storefail.cyr"
 
 var _T_DB = _tt_tmp_path("definition-library-suite");
 var _T_MAXB = 1048576;
@@ -603,6 +606,93 @@ fn test_every_recommendation_is_in_the_library() {
     assert_eq(_agnostic_recommend_domain(AGNOSTIC_RECOMMEND_DOMAINS), 0, "the table ends where it says");
 }
 
+# The store closed and opened again, with nothing carried over in memory.
+fn _t_restart() {
+    agnostic_store_close();
+    patra_init();
+    agnostic_definitions_open(str_from(_T_DB));
+    return 0;
+}
+
+# What the three writes of a definition do below.
+enum _TWriteKind { _T_W_PUT = 0; _T_W_DELETE = 1; _T_W_ROLLBACK = 2; _T_W_COUNT = 3; }
+
+fn _t_write(a, kind) {
+    if (kind == _T_W_PUT) { return _t_put(a, "qa", "three", 0); }
+    if (kind == _T_W_DELETE) { return _t_req(a, AGNOSTIC_METHOD_DELETE, _t_at(_T_DEFS, "/qa"), "", 0); }
+    return _t_rollback(a, "qa", 1, 0);
+}
+
+# `qa`'s goal: 1, 2 or 3 for "one", "two" or "three", 0 when there is no `qa`.
+fn _t_goal_no(a) {
+    var g = _t_goal(a, "qa", 0);
+    if (g == 0) { return 0; }
+    if (str_eq_cstr(g, "one") == 1) { return 1; }
+    if (str_eq_cstr(g, "two") == 1) { return 2; }
+    if (str_eq_cstr(g, "three") == 1) { return 3; }
+    return 9;
+}
+
+# patra changes the rows before the sync that may fail. Until 0.4.7 a replace or a remove whose sync
+# failed answered 404 and left the cached definition alone, so the old one was served until the next
+# start, and the new one, or none, from then on. Each write is made with the first sync failing, then
+# the second, and so on until it gets through.
+fn test_a_failed_write_is_not_a_missing_definition() {
+    test_group("definitions/failed-sync");
+    var a = arena_allocator_growable(8388608);
+    var kind = 0;
+    while (kind < _T_W_COUNT) {
+        var failed = 0;
+        var landed = 0;
+        var wrong_status = 0;
+        var moved = 0;
+        var k = 0;
+        var ok = 0;
+        while (ok == 0 && k < 40) {
+            _t_open();
+            _t_create(a, "qa", "one", 0);
+            _t_put(a, "qa", "two", 0);
+            _t_goal_no(a);              # so that it is in the cache
+            _tf_syncs_fail(1, k);
+            var st = _t_st(_t_write(a, kind));
+            _tf_syncs_fail(0, 0);
+            if (st == HTTP_OK) { ok = 1; }
+            else {
+                failed = failed + 1;
+                if (st != HTTP_INTERNAL) { wrong_status = wrong_status + 1; }
+            }
+            var served = _t_goal_no(a);
+            if (ok == 0 && served != 2) { landed = landed + 1; }
+            _t_restart();
+            if (_t_goal_no(a) != served) { moved = moved + 1; }
+            k = k + 1;
+        }
+        assert_eq(ok, 1, "with every sync passing, the write is a 200");
+        assert_lt(0, failed, "and with one failing it is not");
+        assert_lt(0, landed, "⭐ though the file has it, for a sync that comes after the row");
+        assert_eq(wrong_status, 0, "⭐ every failure is a 500, not a 404 for a definition that is there");
+        assert_eq(moved, 0, "⭐ and what is served after it is what a restart serves");
+        kind = kind + 1;
+    }
+
+    var made = 0;
+    var bad = 0;
+    var n = 0;
+    while (made != AGNOSTIC_HTTP_CREATED && n < 40) {
+        _t_open();
+        _tf_syncs_fail(1, n);
+        made = _t_st(_t_create(a, "qa", "one", 0));
+        _tf_syncs_fail(0, 0);
+        if (made != AGNOSTIC_HTTP_CREATED && made != HTTP_INTERNAL) { bad = bad + 1; }
+        n = n + 1;
+    }
+    assert_lt(1, n, "a create fails with a sync that fails");
+    assert_eq(bad, 0, "⭐ and that is a 500, not a 409 for the row it wrote");
+    assert_eq(_t_st(_t_put(a, "nobody", "one", 0)), HTTP_NOT_FOUND, "a definition that is not there is still a 404");
+    var gone = _t_req(a, AGNOSTIC_METHOD_DELETE, _t_at(_T_DEFS, "/nobody"), "", 0);
+    assert_eq(_t_st(gone), HTTP_NOT_FOUND, "to delete as well");
+}
+
 fn main() {
     alloc_init();
     test_every_write_is_a_version();
@@ -622,6 +712,7 @@ fn main() {
     test_a_team_is_checked();
     test_a_recommendation();
     test_every_recommendation_is_in_the_library();
+    test_a_failed_write_is_not_a_missing_definition();
     agnostic_store_close();
     _tt_unlink_store(_T_DB);
     return assert_summary();

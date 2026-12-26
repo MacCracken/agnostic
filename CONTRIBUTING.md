@@ -16,8 +16,8 @@ the bugs.
 git clone https://github.com/maccracken/agnostic.git
 cd agnostic
 
-# 1. Provision the pinned stdlib snapshot. `cyrius deps` only OVERLAYS
-#    [deps.NAME] on top of lib/ — against an empty lib/ it fails.
+# 1. Provision the pinned stdlib snapshot. `cyrius deps` only overlays
+#    [deps.NAME] on top of lib/: an empty lib/ it fills in part, and says nothing.
 cyrius lib sync --full
 
 # 2. Resolve the git dependencies
@@ -46,12 +46,12 @@ CYRIUS_DCE=1 cyrius build src/main.cyr build/agnostic
 anything that touches the serve path, the collector or the ledger needs step 7 as well: the first
 version of ADR 0022's fix passed every suite and lost most of its crews under load.
 
-⚠ **`check-clean.sh` does not compile `tests/` or `benches/`.** It can be green
+⚠ **`check-clean.sh` does not compile `tests/`.** It can be green
 while a suite fails to build, which has happened. Before opening a PR, confirm
 every unit compiles:
 
 ```bash
-for f in tests/*.tcyr benches/*.bcyr fuzz/*.fcyr; do
+for f in tests/*.tcyr tests/*.bcyr tests/*.fcyr; do
     cyrius build "$f" /tmp/cb >/dev/null || echo "FAIL: $f"
 done
 ```

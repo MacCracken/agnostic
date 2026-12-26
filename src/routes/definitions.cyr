@@ -29,6 +29,10 @@
 # engine cannot act*; reusing it would make two different faults indistinguishable
 # to a retry policy. One is retriable after a `DELETE`, the other is not.
 #
+# **500 when the store answers a write with an error** (0.4.7), on every route here that writes. It
+# means "read it again", because such a write may be stored (`src/engine/store.cyr`). Until 0.4.7 `PUT`
+# and `DELETE` answered 404 for one.
+#
 # **200 on `DELETE`, not 204.** `_agnostic_serve_send` always writes a
 # Content-Type and a body, so a genuine 204 needs a no-body arm in `serve.cyr`.
 # Inventing a response mode for one route is not worth it, and 200-with-a-body
@@ -148,6 +152,12 @@ fn _agnostic_def_not_found_a(a): i64 {
       str_from_a(a, "agent definition not found"));
 }
 
+# The 500 a write earns when the store answered it with an error.
+fn _agnostic_def_failed_a(a): i64 {
+    return agnostic_response_error_a(a, HTTP_INTERNAL,
+      str_from_a(a, "the change may not be stored; read the definition again"));
+}
+
 # Check a request body as a definition, and answer its parsed value, or 0 with a ready-made
 # error response through `out_resp`. Builds nothing on the global heap (0.1.17): every refusal
 # the decoder makes, and the door's `complexity` rule, are made in `a`.
@@ -253,10 +263,7 @@ fn agnostic_route_definition_create_a(a, body: Str, ctx): i64 {
         return agnostic_response_error_a(a, AGNOSTIC_HTTP_INSUFFICIENT_STORAGE,
           str_from_a(a, "the definition store is full; delete a definition before creating another"));
     }
-    if (rc != AGNOSTIC_DEF_OK) {
-        return agnostic_response_error_a(a, HTTP_INTERNAL,
-          str_from_a(a, "could not store the agent definition"));
-    }
+    if (rc != AGNOSTIC_DEF_OK) { return _agnostic_def_failed_a(a); }
 
     agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from_a(a, "definition.create"),
       agnostic_audit_detail_a(a, "key", dkey));
@@ -312,10 +319,7 @@ fn agnostic_route_definition_replace_a(a, key: Str, body: Str, ctx): i64 {
     var rc = agnostic_definitions_replace_if_a(a, dkey, d, if_match);
     if (rc == AGNOSTIC_DEF_MISSING) { return _agnostic_def_not_found_a(a); }
     if (rc == AGNOSTIC_DEF_PRECONDITION) { return _agnostic_def_stale_a(a); }
-    if (rc != AGNOSTIC_DEF_OK) {
-        return agnostic_response_error_a(a, HTTP_INTERNAL,
-          str_from_a(a, "could not store the agent definition"));
-    }
+    if (rc != AGNOSTIC_DEF_OK) { return _agnostic_def_failed_a(a); }
 
     agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from_a(a, "definition.replace"),
       agnostic_audit_detail_a(a, "key", dkey));
@@ -331,9 +335,8 @@ fn agnostic_route_definition_delete_a(a, key: Str, ctx): i64 {
     if (dkey == 0) { return _agnostic_def_not_found_a(a); }
     var rc = agnostic_definitions_remove_if_a(a, dkey, agnostic_reqctx_if_match(ctx));
     if (rc == AGNOSTIC_DEF_PRECONDITION) { return _agnostic_def_stale_a(a); }
-    if (rc != AGNOSTIC_DEF_OK) {
-        return _agnostic_def_not_found_a(a);
-    }
+    if (rc == AGNOSTIC_DEF_MISSING) { return _agnostic_def_not_found_a(a); }
+    if (rc != AGNOSTIC_DEF_OK) { return _agnostic_def_failed_a(a); }
     # ⚠ Recorded at WARNING, not INFO. A deletion is the entry an operator goes
     # looking for, and severity is what `chain_by_severity` filters on.
     agnostic_audit_record(SEV_WARNING, AGNOSTIC_AUDIT_SRC, str_from_a(a, "definition.delete"),
@@ -505,9 +508,7 @@ fn agnostic_route_definition_rollback_a(a, key: Str, body: Str, ctx): i64 {
         return agnostic_response_error_a(a, AGNOSTIC_HTTP_CONFLICT,
           str_from_a(a, "this version would be refused as a definition today; PUT a corrected one instead"));
     }
-    if (rc != AGNOSTIC_DEF_OK) {
-        return agnostic_response_error_a(a, HTTP_INTERNAL, str_from_a(a, "could not store the agent definition"));
-    }
+    if (rc != AGNOSTIC_DEF_OK) { return _agnostic_def_failed_a(a); }
 
     var sb2 = str_builder_new_a(a);
     if (sb2 == 0) { return 0; }

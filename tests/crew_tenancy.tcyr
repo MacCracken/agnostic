@@ -556,6 +556,93 @@ fn test_list_read_is_cut() {
     return 0;
 }
 
+# How many pages the store reads for the newest `limit` crews of `scope` (0: all of them, in no order),
+# counted by patra's read seam, which is armed too far off to fail one.
+fn _t_pages_read(a, scope, limit) {
+    var armed = 1 << 40;
+    agnostic_store_lock();
+    _pt_read_fail_fd = _db_fd(agnostic_store_db());
+    agnostic_store_unlock();
+    _pt_read_fail_skip = armed;
+    _pt_read_fail_pages = 1;
+    _pt_read_fail_on = 1;
+    agnostic_crews_index_page_a(a, str_from(scope), 0 - 1, 0 - 1, limit);
+    _pt_read_fail_on = 0;
+    _pt_read_fail_pages = 0;
+    return armed - _pt_read_fail_skip;
+}
+
+# 1 when `rows` are crews `from`, `from - 1`, ... of `_`, `count` of them: every tenth crew is another
+# tenant's, so it is stepped over.
+fn _t_newest_are(rows, from, count) {
+    if (vec_len(rows) != count) { return 0; }
+    var n = from;
+    var i = 0;
+    while (i < count) {
+        if (n % 10 == 0) { n = n - 1; }
+        var id = agnostic_crew_row_get(vec_get(rows, i), AGNOSTIC_CR_CREW_ID);
+        var d = str_data(id) + 32;
+        var got = (load8(d) - 48) * 512 + (load8(d + 1) - 48) * 64 + (load8(d + 2) - 48) * 8 + load8(d + 3) - 48;
+        if (got != n) { return 0; }
+        n = n - 1;
+        i = i + 1;
+    }
+    return 1;
+}
+
+# ⭐ 0.4.7: the newest crews are read from the end of an index, not picked out of every crew the tenant
+# ever ran. The database is one 0.4.6 left, and past the 1024 rows where patra stops looking `scope` up.
+fn test_the_newest_crews_are_not_a_scan() {
+    test_group("tenancy/newest-index");
+    agnostic_store_close();
+    sys_unlink(_T_DB);
+    patra_init();
+    agnostic_store_open(str_from(_T_DB));
+    agnostic_store_ensure(AGNOSTIC_CREW_TABLE_SQL);
+    agnostic_store_ensure(AGNOSTIC_CREW_INDEX_SQL);
+    agnostic_store_ensure(AGNOSTIC_CREW_IDX_TABLE_SQL);
+    agnostic_store_ensure(AGNOSTIC_CREW_IDX_INDEX_SQL);
+    agnostic_store_ensure(AGNOSTIC_CREW_INFLIGHT_TABLE_SQL);
+    agnostic_store_ensure(AGNOSTIC_CREW_PARTIAL_TABLE_SQL);
+    agnostic_store_ensure(AGNOSTIC_CREW_IDX_TARGET_SQL);
+    agnostic_store_lock();
+    patra_set_sync_mode(agnostic_store_db(), PATRA_SYNC_BATCH);
+    agnostic_store_unlock();
+    var a = arena_allocator_growable(4194304);
+    var doc = str_from("{\"status\":\"completed\"}");
+    var i = 0;
+    # Three crews to a millisecond, so a limit can fall inside a tie, and not stored in the listing's order.
+    while (i < 1500) {
+        var n = (i * 7) % 1500;
+        var scope = "_";
+        if (n % 10 == 0) { scope = "acme"; }
+        _t_stored(a, n, scope, AGNOSTIC_CREW_COMPLETED, 1700000000000 + n / 3, doc);
+        i = i + 1;
+    }
+    var before = _t_pages_read(a, "_", 10);
+    assert_eq(_t_newest_are(agnostic_crews_index_page_a(a, str_from("_"), 0 - 1, 0 - 1, 50), 1499, 50), 1,
+      "precondition: without the index, the newest fifty");
+
+    assert_eq(agnostic_crews_ensure(), 1, "the next start adds the index over what is stored");
+    assert_eq(agnostic_crews_ensure(), 1, "and the one after finds it there");
+    var after = _t_pages_read(a, "_", 10);
+    assert_lt(after * 4, before, "⭐ the newest ten take under a quarter of the pages they did");
+    var all = _t_pages_read(a, "_", 0);
+    assert_lt(after * 4, all, "and of what every crew takes");
+    assert_lt(_t_pages_read(a, "acme", 0) * 2, all, "⭐ and a tenant with few is still looked up by its scope");
+
+    assert_eq(_t_newest_are(agnostic_crews_index_page_a(a, str_from("_"), 0 - 1, 0 - 1, 50), 1499, 50), 1,
+      "⭐ they are the same fifty, in the same order");
+    assert_eq(_t_newest_are(agnostic_crews_index_page_a(a, str_from("_"), 0 - 1, 1700000000000 + 300, 50), 902, 50), 1,
+      "from a cursor in the middle, the fifty before it");
+    assert_eq(_t_newest_are(agnostic_crews_index_page_a(a, str_from("_"), 0 - 1, 1700000000000 + 3, 50), 11, 10), 1,
+      "and at the end, what is left");
+    _t_stored(a, 1501, "_", AGNOSTIC_CREW_COMPLETED, 1700000001000, doc);
+    var rows = agnostic_crews_index_page_a(a, str_from("_"), 0 - 1, 0 - 1, 1);
+    assert_eq(_t_newest_are(rows, 1501, 1), 1, "a crew stored since comes first");
+    return 0;
+}
+
 # ⭐ 0.2.3: a stored crew goes out as the bytes it was stored as, and belongs to its scope with
 # or without a parse.
 fn test_stored_bytes() {
@@ -718,6 +805,7 @@ fn main() {
     test_idempotency_key();
     test_request_limits();
     test_list_read_is_cut();
+    test_the_newest_crews_are_not_a_scan();
     test_stored_bytes();
     test_definitions_are_per_tenant();
     agnostic_store_close();

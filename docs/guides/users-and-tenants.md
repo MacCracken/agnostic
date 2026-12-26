@@ -95,10 +95,12 @@ curl -sS -X POST localhost:8000/api/v1/auth/api-keys -H "Authorization: Bearer $
   -H 'Content-Type: application/json' -d '{"label":"ci"}'
 ```
 
-The `api_key` in the answer is shown once. Send it as `Authorization: ApiKey <key>`. A key takes its user's
-current role and lasts until it is revoked. A key cannot mint another, so a stolen one cannot outlive
+The `api_key` in the answer is shown once. Send it as `Authorization: ApiKey <key>`. A **500** in its place
+may have stored a key whose value nobody has: list the keys, and revoke it if it is there. A key takes its
+user's current role and lasts until it is revoked. A key cannot mint another, so a stolen one cannot outlive
 being revoked. Revoke one with `DELETE /api/v1/auth/api-keys/{id}`, and an
-administrator can use `DELETE /api/v1/users/{id}/api-keys/{key}`.
+administrator can use `DELETE /api/v1/users/{id}/api-keys/{key}`. A **500** from either means the key may
+still work: list the keys, and revoke it again if it is there.
 
 A password change does not revoke keys. If an account is compromised, revoke them too.
 
@@ -111,5 +113,6 @@ read -rs PW && printf '%s\n' "$PW" | ./build/agnostic admin reset-password you@e
 ```
 
 It reads the same `AGNOSTIC_DB_PATH` and `AGNOSTIC_AUDIT_PATH` as the server, refuses while a server is
-running, and records the reset in the audit trail. The password comes from stdin because a command-line
-argument is visible to every user of the machine.
+running, and records the reset in the audit trail. If it says that the password may not be stored, run it
+again: a reset is recorded once it succeeds. The password comes from stdin because a command-line argument is
+visible to every user of the machine.

@@ -1690,8 +1690,15 @@ fn _agnostic_summary_execute(ctx, input): i64 {
 
 # One tool of the batch into `r`. Its name and description stay on the global heap for the process's
 # life, as the engine's own tools' do: mount time, once.
+#
+# ⚠ **A tool says what it touches** (agnosai's ADR 048, 0.4.7). One that does not is taken to return
+# text from outside and to change something, so a task that called two of these had the second logged
+# as a change made after outside text was read. These work on what the model sent, and only answer.
 fn _agnostic_qa_register_one(r, name, desc, schema_fp, execute_fp): i64 {
-    agnosai_tool_registry_register(r, agnosai_tool_new(str_from(name), str_from(desc), schema_fp, execute_fp, 0));
+    var t = agnosai_tool_new(str_from(name), str_from(desc), schema_fp, execute_fp, 0);
+    agnosai_tool_with_outside_text(t, 0);
+    agnosai_tool_with_changes(t, 0);
+    agnosai_tool_registry_register(r, t);
     return 1;
 }
 

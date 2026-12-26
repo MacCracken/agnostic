@@ -87,7 +87,7 @@ fn agnostic_route_plugin_set_a(a, id: Str, body: Str): i64 {
     var rc = agnostic_plugin_set_enabled(p, on);
     if (rc == AGNOSTIC_PLUGIN_SET_FAILED) {
         return agnostic_response_error_a(a, HTTP_INTERNAL,
-          str_from_a(a, "could not store the plugin setting; nothing changed"));
+          str_from_a(a, "the change may not be stored; read the plugin again"));
     }
     if (rc == AGNOSTIC_PLUGIN_SET_CHANGED) {
         # After the store lock is released — the audit lock is never taken under it.

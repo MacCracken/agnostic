@@ -618,12 +618,16 @@ fn test_registered() {
     var i = 0;
     var bad = 0;
     var arrays = 0;
+    var outside = 0;
+    var changes = 0;
     while (i < 8) {
         var nm = _agnostic_tool_word_at(a, names, i);
         var t = agnosai_tool_registry_get(r, nm);
         if (t == 0) { bad = bad + 1; }
         if (t != 0) {
             if (_t_wire_name(nm) != 1) { bad = bad + 1; }
+            if (agnosai_tool_outside_text(t) != 0) { outside = outside + 1; }
+            if (agnosai_tool_changes(t) != 0) { changes = changes + 1; }
             var def = bayan_json_v_build_a(a, agnosai_tool_definition_a(a, t));
             if (def == 0) { bad = bad + 1; }
             if (def != 0 && str_contains_cstr(def, "\"items\":{}") == 1) { arrays = arrays + 1; }
@@ -632,6 +636,8 @@ fn test_registered() {
     }
     assert_eq(bad, 0, "⭐ each is held by its name, a name the engine takes, with a definition that renders");
     assert_eq(arrays, 8, "and each has a list a provider takes, with its items open");
+    assert_eq(outside, 0, "⭐ none returns text from outside");
+    assert_eq(changes, 0, "⭐ nor changes anything, so a call to one is never logged as a change");
     var t2 = agnosai_tool_registry_get(r, str_from_a(a, "release_readiness"));
     var v = bayan_json_v_parse_a(a, str_from_a(a, "{\"criteria\":[{\"name\":\"a\",\"value\":1,\"min\":2}]}"));
     var input = agnosai_tool_input_from_value_a(a, v);

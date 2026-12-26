@@ -59,6 +59,19 @@
 #
 # Why one lock and not one handle per worker — patra's own recommendation for
 # READ parallelism — is `docs/adr/0003-one-store-lock-not-a-handle-per-worker.md`.
+#
+# ## ⚠ A write that failed may be in the file (0.4.7)
+#
+# patra writes a statement's rows, then the file header, then syncs, and since 1.16.2 a failure of
+# the last two answers `PATRA_ERR_IO` with the rows changed. So a failed write says neither that it
+# landed nor that it did not, and nothing here may act as if it knew:
+#
+#   * What is kept in memory beside a row (the definition cache, a plugin's switch) is taken from
+#     the file again. Left as it was, it would answer one thing until a restart and another after.
+#   * The failure is an answer of its own, a 500. It is not "there is none", which a row still there
+#     contradicts, nor "it exists already", which would be this write's own row.
+#
+# The audit trail has a handle of its own and the same rule (`src/engine/audit.cyr`).
 
 # The shared handle. 0 until mount opens it.
 var _agnostic_store_db = 0;

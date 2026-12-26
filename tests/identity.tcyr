@@ -8,8 +8,11 @@
 #   4. The last super administrator stays.
 #   5. A password change ends older tokens, and an API key is a separate thing to revoke.
 #   6. No password and no raw key reaches the trail, the store or a later answer.
+#   7. A write the store answered with an error is a 500: never a key said to be gone, nor an address
+#      or a tenant said to be somebody else's (0.4.7).
 include "src/app.cyr"
 include "tests/support/tmp.cyr"   # scratch paths under $TMPDIR (0.1.15)
+include "tests/support/storefail.cyr"
 
 var _T_DB = _tt_tmp_path("identity-suite");
 var _T_AUDIT = _tt_tmp_path("identity-suite-audit");
@@ -474,6 +477,78 @@ fn test_tenants() {
     assert_eq(_t_st(a, AGNOSTIC_METHOD_DELETE, "/api/v1/tenants/acme", "", cr), HTTP_NOT_FOUND, "once");
 }
 
+# patra changes the rows before the sync that may fail. Until 0.4.7 a revocation whose sync failed
+# said "not found", and a user or tenant whose sync failed was found again and refused as taken.
+fn test_a_failed_write() {
+    test_group("identity/failed-sync");
+    _t_open();
+    var a = arena_allocator(16777216);
+    var u = _t_user(a, "k@x.example", AGNOSTIC_ROLE_OPERATOR, 0);
+    var root = _t_user(a, "r@x.example", AGNOSTIC_ROLE_SUPER_ADMIN, 0);
+    var cu = _t_as(a, u);
+    var cr = _t_as(a, root);
+    var keys = "/api/v1/auth/api-keys";
+
+    var made = _t_req(a, AGNOSTIC_METHOD_POST, str_from(keys), "{}", cu);
+    var del = _t_url("/api/v1/auth/api-keys/", _t_field(a, made, "id"), "");
+    _tf_syncs_fail(1, 0);
+    var r = _t_req(a, AGNOSTIC_METHOD_DELETE, del, "", cu);
+    _tf_syncs_fail(0, 0);
+    assert_eq(agnostic_response_status(r), HTTP_INTERNAL, "⭐ a revocation that fails is not \"not found\"");
+    var raw = agnostic_apikey_issue_a(a, u, 0);
+    _tf_syncs_fail(1, 0);
+    assert_eq(agnostic_apikey_revoke_a(a, raw), 0 - 1, "nor is one by the key itself");
+    _tf_syncs_fail(0, 0);
+    agnostic_apikey_revoke_a(a, raw);
+    assert_eq(agnostic_apikey_revoke_a(a, raw), 0, "a key that is gone is");
+
+    # A key whose sync failed: the store has it and nobody has its value, so the answer sends the
+    # caller to the list, where it can be revoked.
+    var held = _t_total(_t_req(a, AGNOSTIC_METHOD_GET, str_from(keys), "", cu));
+    _tf_syncs_fail(1, 0);
+    r = _t_req(a, AGNOSTIC_METHOD_POST, str_from(keys), "{\"label\":\"lost\"}", cu);
+    _tf_syncs_fail(0, 0);
+    assert_eq(agnostic_response_status(r), HTTP_INTERNAL, "a key that may not be stored is a 500");
+    assert_eq(_t_field(a, r, "api_key"), 0, "with no value to use");
+    assert_eq(str_eq_cstr(_t_field(a, r, "error"),
+        "the key may be stored, and its value is lost; revoke it if it is listed"), 1, "⭐ which says what to do");
+    r = _t_req(a, AGNOSTIC_METHOD_GET, str_from(keys), "", cu);
+    assert_eq(_t_total(r), held + 1, "precondition: the store has the key");
+    var rows = bayan_json_v_obj_get_by_cstr(agnostic_response_body(r), "keys");
+    var lost = 0;
+    var i = 0;
+    while (i < bayan_json_v_arr_len(rows)) {
+        var k = bayan_json_v_arr_get(rows, i);
+        if (str_eq_cstr(agnostic_req_str(k, str_from("label")), "lost") == 1) {
+            lost = agnostic_req_str(k, str_from("id"));
+        }
+        i = i + 1;
+    }
+    assert_neq(lost, 0, "⭐ and lists it by its label");
+    if (lost == 0) { return 0; }
+    del = _t_url("/api/v1/auth/api-keys/", lost, "");
+    assert_eq(agnostic_response_status(_t_req(a, AGNOSTIC_METHOD_DELETE, del, "", cu)), HTTP_OK,
+      "so it can be revoked");
+    assert_eq(_t_total(_t_req(a, AGNOSTIC_METHOD_GET, str_from(keys), "", cu)), held, "and is gone");
+
+    var user = "{\"email\":\"new@x.example\",\"password\":\"twelve-chars\",\"role\":\"viewer\"}";
+    _tf_syncs_fail(1, 0);
+    var st = _t_st(a, AGNOSTIC_METHOD_POST, "/api/v1/users", user, cr);
+    _tf_syncs_fail(0, 0);
+    assert_neq(agnostic_users_find_a(a, str_from("new@x.example")), 0, "precondition: the store has the user");
+    assert_eq(st, HTTP_INTERNAL, "⭐ who is not refused as somebody else's address");
+    assert_eq(_t_st(a, AGNOSTIC_METHOD_POST, "/api/v1/users", user, cr), AGNOSTIC_HTTP_CONFLICT,
+      "as a second one is");
+
+    _tf_syncs_fail(1, 0);
+    st = _t_st(a, AGNOSTIC_METHOD_POST, "/api/v1/tenants", "{\"key\":\"acme\"}", cr);
+    _tf_syncs_fail(0, 0);
+    assert_neq(agnostic_tenant_find_a(a, str_from("acme")), 0, "precondition: the store has the tenant");
+    assert_eq(st, HTTP_INTERNAL, "⭐ which is not refused as taken");
+    assert_eq(_t_st(a, AGNOSTIC_METHOD_POST, "/api/v1/tenants", "{\"key\":\"acme\"}", cr), AGNOSTIC_HTTP_CONFLICT,
+      "as a second one is");
+}
+
 # With authentication off there is no principal, and no route here has anyone to act for.
 fn test_authentication_off() {
     test_group("identity/off");
@@ -612,6 +687,7 @@ fn main() {
     test_your_password();
     test_your_keys();
     test_tenants();
+    test_a_failed_write();
     test_authentication_off();
     test_no_secret_is_kept();
     test_recovery_command();

@@ -2,8 +2,8 @@
 #
 # ## ⚠ The lookup key is a BUCKET, not an identity
 #
-# patra allows exactly one index per table and `tbl_create` auto-indexes column 0
-# when its type is `COL_INT` (`lib/patra.cyr:3438`). So both tables put a
+# patra gives a table one unnamed index, and `tbl_create` makes it on column 0
+# when its type is `COL_INT`. So both tables put a
 # 63-bit truncated SHA-256 in column 0 and get their index for free: this module
 # issues **zero `CREATE INDEX`** statements, and `uid` serves both "find by id"
 # and "find by email" without a second table or a scan.
@@ -15,14 +15,12 @@
 # below therefore re-verifies the full value before returning, and the API-key
 # path does it in constant time. Do not "optimise" those compares away.
 #
-# ## ⚠ A STR column is 256 fixed bytes, so an over-long value TRUNCATES
+# ## ⚠ A STR column is 256 fixed bytes, so an over-long value is REFUSED
 #
-# `COL_STR_SZ = 256` (`lib/patra.cyr:29`) and `_row_write_str` memsets then
-# copies — a longer value is silently cut. For an email that is not a storage
-# wart, it is a **collision primitive**: two addresses sharing their first 255
-# bytes would become one row, and whichever registered first would own the
-# other's login. Length is refused at the door instead, in
-# `agnostic_users_create_a`, rather than discovered later.
+# patra cut such a value in silence until its 2026-08-18 audit, and one looked up until 1.17.0. For an
+# email that is not a storage wart, it is a **collision primitive**: two addresses sharing their first
+# 255 bytes would be one row, and whichever registered first would own the other's login. Length is
+# refused at the door, in `agnostic_users_create_a`, so none of it rests on patra.
 #
 # ## What is stored, and what is not
 #
@@ -67,8 +65,8 @@ var AGNOSTIC_USERS_TOKENS_SQL = "ALTER TABLE agnostic_users ADD COLUMN tokens_fr
 
 # Ensure both tables. Mount time only. Returns 1 when the schema is in place.
 #
-# ⚠ No `CREATE INDEX` — see the module header. Adding one would be a second
-# index on the same table, which patra cannot hold.
+# ⚠ No `CREATE INDEX` — see the module header. An unnamed one would replace the
+# index on column 0, which every lookup here uses.
 fn agnostic_auth_ensure(): i64 {
     if (agnostic_store_ensure(AGNOSTIC_USERS_TABLE_SQL) == 0) { return 0; }
     if (agnostic_store_ensure(AGNOSTIC_USERS_TOKENS_SQL) == 0) { return 0; }
@@ -156,10 +154,12 @@ fn agnostic_users_uid_a(a, email: Str): i64 {
     return uid;
 }
 
-# Create a user. Returns the new `uid`, or 0.
+# Create a user. Returns the new `uid`, 0 when it was refused, or -1 when the store answered the
+# write with an error (0.4.7). After a -1 the user may be there (`src/engine/store.cyr`), and a caller
+# that reads it back must not take it for somebody else's.
 #
 # Refuses, rather than corrupting: an email longer than `AGNOSTIC_EMAIL_MAX`
-# (which a STR column would truncate into somebody else's row), an unknown role,
+# (which a STR column refuses), an unknown role,
 # an address that already exists, and a password the hasher would not take.
 #
 # ⚠ **A shed hash is not a failure of this function's contract but it looks like
@@ -217,7 +217,7 @@ fn _agnostic_users_insert_locked_a(a, uid, lower: Str, rec: Str, role, tn: Str):
     patra_bind_int(st, 5, clock_epoch_secs());
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return 0; }
+    if (rc != PATRA_OK) { return 0 - 1; }
     return uid;
 }
 
@@ -769,7 +769,9 @@ fn agnostic_auth_bootstrap_a(a, email: Str, password: Str): i64 {
     # identities has already been bootstrapped, whoever those identities are.
     if (agnostic_users_count() != 0) { return 0; }
 
-    return agnostic_users_create_a(a, email, password, AGNOSTIC_ROLE_SUPER_ADMIN, 0);
+    var uid = agnostic_users_create_a(a, email, password, AGNOSTIC_ROLE_SUPER_ADMIN, 0);
+    if (uid < 0) { return 0; }
+    return uid;
 }
 
 # --- API keys -------------------------------------------------------------
@@ -858,7 +860,8 @@ fn agnostic_apikeys_of(uid): i64 {
     return r;
 }
 
-# Revoke `uid`'s key `kid`. 1 when it went, 0 when `uid` holds no such key.
+# Revoke `uid`'s key `kid`. 1 when it went, 0 when `uid` holds no such key, -1 when the store
+# answered with an error, and the key may still work (0.4.7).
 #
 # ⚠ **By owner and id, so the raw key is not needed**: `agnostic_apikey_revoke_a` takes the raw
 # key, which an administrator never sees and a user may have lost.
@@ -871,30 +874,33 @@ fn agnostic_apikey_revoke_id(uid, kid): i64 {
 
 # `agnostic_apikey_revoke_id`'s body. The caller holds the store lock.
 fn _agnostic_apikey_revoke_id_locked(uid, kid): i64 {
+    if (uid == 0 || kid == 0) { return 0; }
     var db = agnostic_store_db();
-    if (db == 0 || uid == 0 || kid == 0) { return 0; }
+    if (db == 0) { return 0 - 1; }
     var sq = patra_prepare(db, "SELECT kid FROM agnostic_apikeys WHERE kid = ? AND kuid = ?");
-    if (sq == 0) { return 0; }
+    if (sq == 0) { return 0 - 1; }
     patra_bind_int(sq, 0, kid);
     patra_bind_int(sq, 1, uid);
     var rs = patra_query_prepared(db, sq);
     patra_finalize(sq);
-    if (rs == 0) { return 0; }
+    if (rs == 0) { return 0 - 1; }
     var n = patra_result_count(rs);
     patra_result_free(rs);
     if (n == 0) { return 0; }
 
     var sd = patra_prepare(db, "DELETE FROM agnostic_apikeys WHERE kid = ? AND kuid = ?");
-    if (sd == 0) { return 0; }
+    if (sd == 0) { return 0 - 1; }
     patra_bind_int(sd, 0, kid);
     patra_bind_int(sd, 1, uid);
     var rc = patra_exec_prepared(db, sd);
     patra_finalize(sd);
-    if (rc != PATRA_OK) { return 0; }
+    if (rc != PATRA_OK) { return 0 - 1; }
     return 1;
 }
 
-# Mint an API key for `uid`. Returns the raw key as hex, in `a`, or 0.
+# Mint an API key for `uid`. Returns the raw key as hex, in `a`; 0 when nothing was written; or -1
+# when the store answered with an error, and the key may be there with nobody holding its value
+# (0.4.7).
 #
 # ⚠ **The return value is the only time the key exists.** Only its SHA-256 hex
 # reaches the table. A caller that discards this Str has to mint another; there
@@ -935,7 +941,7 @@ fn _agnostic_apikey_issue_locked_a(a, uid, label: Str): i64 {
     patra_bind_int(st, 4, clock_epoch_secs());
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return 0; }
+    if (rc != PATRA_OK) { return 0 - 1; }
     return raw;
 }
 
@@ -984,7 +990,8 @@ fn _agnostic_apikey_resolve_locked_a(a, presented: Str): i64 {
     return found;
 }
 
-# Revoke every key whose digest matches `presented`. Returns how many went.
+# Revoke the key `presented`. 1 when it went, 0 when there is no such key, -1 when the store answered
+# with an error, and the key may still work (0.4.7).
 fn agnostic_apikey_revoke_a(a, presented: Str): i64 {
     agnostic_store_lock();
     var r = _agnostic_apikey_revoke_locked_a(a, presented);
@@ -1002,11 +1009,11 @@ fn _agnostic_apikey_revoke_locked_a(a, presented: Str): i64 {
     if (digest == 0) { return 0; }
 
     var st = patra_prepare(db, "DELETE FROM agnostic_apikeys WHERE khash = ?");
-    if (st == 0) { return 0; }
+    if (st == 0) { return 0 - 1; }
     patra_bind_text(st, 0, str_data(digest), str_len(digest));
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return 0; }
+    if (rc != PATRA_OK) { return 0 - 1; }
     return 1;
 }
 

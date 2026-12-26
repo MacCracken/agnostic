@@ -93,9 +93,29 @@ fn _agnostic_settings_get_locked_a(a, key: Str): i64 {
     return str_new_a(a, buf, n);
 }
 
+# Whether `key` holds `value`. 1 or 0, and 0 when it cannot be read. The caller holds the store lock.
+# Allocates nothing.
+fn _agnostic_settings_is_locked(key: Str, value: Str): i64 {
+    var db = agnostic_store_db();
+    if (db == 0) { return 0; }
+    var st = patra_prepare(db, "SELECT sval FROM agnostic_settings WHERE skey = ?");
+    if (st == 0) { return 0; }
+    patra_bind_text(st, 0, str_data(key), str_len(key));
+    var rs = patra_query_prepared(db, st);
+    patra_finalize(st);
+    if (rs == 0) { return 0; }
+    var is = 0;
+    if (patra_result_count(rs) > 0 && patra_result_get_str_len(rs, 0, 0) == str_len(value)) {
+        is = memeq(patra_result_get_str(rs, 0, 0), str_data(value), str_len(value));
+    }
+    patra_result_free(rs);
+    return is;
+}
+
 # Store `value` under `key`, replacing any value already there. Returns 1 when the
-# write landed, 0 when it did not — an illegal key, an over-long value, no database,
-# or a failed write. A 0 must never be reported to a caller as a change.
+# write landed, 0 when it did not — an illegal key, an over-long value, no database —
+# or may not have: a failed write (`store.cyr`). A 0 must never be reported to a caller
+# as a change, and after a failed write not as "nothing changed" either.
 fn agnostic_settings_put(key: Str, value: Str): i64 {
     agnostic_store_lock();
     var r = _agnostic_settings_put_locked(key, value);

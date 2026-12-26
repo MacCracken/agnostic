@@ -61,7 +61,8 @@ nobody. Two lock operations cost less than that, and the benchmarks do not show 
   its bracket just before it calls `_agnostic_serve_send` passes both, and the race does not show it either, so that
   one line is held by reading.
 - **Not done**: libro's audit entry (about 250 B per record) and sandhi's 480 B per exchange are still on the
-  global heap. Both are filed with their owners.
+  global heap. Both are filed with their owners. *Since 0.4.7 neither is: an audited append keeps nothing, and
+  neither does a crew whose task a model answers.*
 
 ## Alternatives considered
 

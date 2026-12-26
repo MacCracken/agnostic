@@ -42,8 +42,9 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain matches the pin
@@ -58,7 +59,7 @@ jobs:
           fi
 
       - name: Sync the pinned stdlib snapshot
-        # `cyrius deps` only OVERLAYS [deps.NAME]; against an empty lib/ it fails.
+        # `cyrius deps` only overlays [deps.NAME]: against an empty lib/ it leaves a partial one.
         run: cyrius lib sync --full
 
       - name: Resolve dependencies
@@ -94,13 +95,14 @@ jobs:
         # first-party-standards.md:419 — "every tagged release runs cyrius bench
         # and attaches results as release assets. Every version gets a
         # permanent, reproducible performance snapshot."
+        #
+        # The releases before 0.4.7 attached "no benchmarks yet": the step asked `ls` for `benches/*.bcyr`
+        # as well, which fails when there is none. `pipefail`, because `tee` succeeds whatever came before it.
         continue-on-error: true
+        timeout-minutes: 15
         run: |
-          if ls benches/*.bcyr tests/*.bcyr >/dev/null 2>&1; then
-            cyrius bench 2>&1 | tee bench-results.txt
-          else
-            echo "no benchmarks yet" > bench-results.txt
-          fi
+          set -o pipefail
+          cyrius bench 2>&1 | tee bench-results.txt
 
       - name: Extract changelog
         # Pull the tagged section out of CHANGELOG.md for the release body.

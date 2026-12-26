@@ -86,13 +86,16 @@ traceparents the engine does; and span export starts when `OTEL_EXPORTER_OTLP_EN
     (its ADR 023 and threat-model surface 7). An authenticated caller can choose the trace id a crew's
     spans join, and a `-00` flag (not sampled) switches off span export for its own crews. Only spans
     are lost: logs, the audit trail and results are not. An operator switch to restart an untrusted
-    context is an agnosai follow-up.
+    context is an agnosai follow-up. *Since 0.4.7 `AGNOSTIC_OTEL_INBOUND` is that switch, on agnosai 2.6.2's:
+    `restart` gives the request a trace of its own that links to the caller's, and `record` joins the caller's
+    and exports whatever its flag says. This is still the default.*
   - agnosai logs the endpoint it exports to at INFO. Userinfo in the URL is refused at start-up
     for that reason (and because sandhi cannot send it); credentials go in
     `OTEL_EXPORTER_OTLP_HEADERS`.
   - **Export still costs a little memory for good:** ~480 B per batch stays on the global bump,
     inside sandhi's own dispatch path (16 B of it the stdlib's `sockaddr_in`). At one batch a
-    second under continuous load that is ~41 MB a day. Filed upstream (agnosai's roadmap, C).
+    second under continuous load that is ~41 MB a day. Filed upstream (agnosai's roadmap, C). *Closed there:
+    measured at 0.4.6 and 0.4.7, a batch keeps nothing.*
   - The `traceparent` check is stricter than 0.1.13's. A header 0.1.13 carried (uppercase hex, a
     non-`00` version, a zero id) is now replaced by a minted one. No conforming sender produces
     them.

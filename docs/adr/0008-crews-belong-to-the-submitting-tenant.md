@@ -58,6 +58,8 @@ other.**
   0.1.9 have no index row, so they are not listed (`GET /crews/{id}` still answers them). The
   listing reads every index row of the caller's scope per call; patra answers a scope with 1024 or
   more rows by scanning rather than truncating, so a very large tenant costs a scan.
+  *Note, 0.4.7:* the newest page is read from an index on `submitted`, and costs what it shows. A page
+  deep in a long history still costs a scan.
   Idempotency keys do not survive a restart: a retry with a key the restarted process never saw
   starts a new crew.
 - **Neutral** — There is no cross-tenant view, even for a super-admin; one can be added as its own

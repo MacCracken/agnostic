@@ -30,7 +30,7 @@ process.on('exit', () => { try { chrome.kill('SIGKILL'); server.kill('SIGKILL');
 process.on('uncaughtException', (e) => { console.log('HARNESS ERROR:', e.message); process.exit(2); });
 process.on('unhandledRejection', (e) => { console.log('HARNESS ERROR:', e && e.message); process.exit(2); });
 await waitUrl(BASE + '/health');
-await sleep(500);   // the gateway has no route to wait on
+await waitUrl(`http://127.0.0.1:${GATEWAY}/v1/models/catalog`);
 const login = await (await fetch(BASE + '/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'root@example.com', password: 'root-password-123' }) })).json();
 const auth = { Authorization: 'Bearer ' + login.token, 'Content-Type': 'application/json' };
 await fetch(BASE + '/api/v1/plugins/crews', { method: 'PUT', headers: auth, body: '{"enabled":true}' });

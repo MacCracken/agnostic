@@ -10,8 +10,10 @@
 #      delete another's — and the default scope `_` is a third, separate space.
 #   4. The limits hold: size (413), count (507), key shape (422).
 #   5. The two transport predicates the ladder uses answer correctly at their edges.
+#   6. A write the store answered with an error is a 500, for a delete as well (0.4.7).
 include "src/app.cyr"
 include "tests/support/tmp.cyr"   # scratch paths under $TMPDIR (0.1.15)
+include "tests/support/storefail.cyr"
 
 var _T_PDB = _tt_tmp_path("plugindata-suite");
 var _T_PAUDIT = _tt_tmp_path("plugindata-audit");
@@ -460,6 +462,31 @@ fn test_revisions() {
       "the revision is the content's: the same bytes, the same ETag");
 }
 
+# patra changes the row before the sync that may fail. Until 0.4.7 a delete whose sync failed was a
+# 404, whether the document had gone or not.
+fn test_a_failed_write() {
+    test_group("plugindata/failed-sync");
+    var a = arena_allocator_growable(4194304);
+    agnostic_authn_set_mode(AGNOSTIC_AUTH_OFF);
+    var url = "/api/v1/plugins/swarm/data/s-1";
+    _t_open();
+    agnostic_plugindata_reset();
+    _tf_syncs_fail(1, 0);
+    assert_eq(_t_status(_t_req(a, AGNOSTIC_METHOD_PUT, url, "{}", 0)), HTTP_INTERNAL, "a PUT that fails is a 500");
+    _tf_syncs_fail(0, 0);
+    var put = _t_status(_t_req(a, AGNOSTIC_METHOD_PUT, url, "{}", 0));
+    assert_lt(put, 300, "and the next one gets through");
+    assert_eq(agnostic_plugindata_delete(a, 0, agnostic_plugin_find(str_from("swarm")), str_from("none")), 0,
+      "there is no such document");
+    _tf_syncs_fail(1, 0);
+    var del = _t_req(a, AGNOSTIC_METHOD_DELETE, url, "", 0);
+    _tf_syncs_fail(0, 0);
+    assert_eq(_t_status(del), HTTP_INTERNAL, "⭐ a DELETE that fails is a 500, and not a 404");
+    _t_req(a, AGNOSTIC_METHOD_DELETE, url, "", 0);
+    del = _t_req(a, AGNOSTIC_METHOD_DELETE, url, "", 0);
+    assert_eq(_t_status(del), HTTP_NOT_FOUND, "which is for a document that is not there");
+}
+
 fn main() {
     alloc_init();
     thread_local_init();
@@ -471,6 +498,7 @@ fn main() {
     test_routes();
     test_transport_ladder();
     test_revisions();
+    test_a_failed_write();
     agnostic_store_close();
     _tt_unlink_store(_T_PDB);
     _tt_unlink_store(_T_PAUDIT);

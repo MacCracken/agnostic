@@ -60,15 +60,15 @@ AGNOSTIC_PRESET_COMPLETE_LEAN = "src/presets/complete-lean.json"
 [test]
 stdlib = ["assert", "bench"]
 
-[deps.agnosai]
-git = "https://github.com/MacCracken/agnosai.git"
-tag = "2.8.7"
-modules = ["dist/agnosai.cyr"]
-
 [deps.libro]
 git = "https://github.com/MacCracken/libro.git"
-tag = "2.11.3"
+tag = "2.15.0"
 modules = ["dist/libro.cyr"]
+
+[deps.agnosai]
+git = "https://github.com/MacCracken/agnosai.git"
+tag = "2.9.1"
+modules = ["dist/agnosai.cyr"]
 
 [release]
 bins = ["agnostic"]

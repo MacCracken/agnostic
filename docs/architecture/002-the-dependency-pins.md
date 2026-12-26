@@ -45,16 +45,21 @@ them. A `[deps.X]` block here is an override, even with no `modules`: such a blo
 `modules = ["dist/X.cyr"]`, and the root's tag wins. To move one of them, release agnosai and
 re-pin it.
 
-## Two root blocks, in this order
+## Two root blocks, and which is first
 
 `libro` is declared here because `src/engine/audit.cyr` calls it directly. Reaching it only through
 agnosai and bote would let a bote that dropped it take the audit chain away, and would leave its
 version to whatever bote pinned.
 
-It comes after `[deps.agnosai]` on purpose. The root manifest resolves first, then each dep's own
-deps breadth-first in manifest order, and the first declaration of a name wins. agnosai declares
-the sigil fold. Listed first, libro's sigil would be the one the lock records whenever the two
-differ, and libro can declare a sigil past the fold (`state.md` says whether it does now).
+**The block whose sigil is the fold comes first.** The root manifest resolves first, then each dep's
+own deps breadth-first in manifest order, and the first declaration of a name wins. agnosai and libro
+each declare a sigil, and either can be past the fold, so the order is looked at again at each move of
+a tag. libro has been first since 0.4.7: libro 2.15.0 declares 3.14.9, which cyrius 6.7.24 folds, and
+agnosai 2.9.1 declares 3.14.10. Through 0.4.6 it was the other way round. `lib/` is the same in either
+order, and only the lock's commit for sigil differs. Delete `cyrius.lock` before the `cyrius deps` that
+follows a change of order: over an existing one it adds the new commit and keeps the old. To see which
+is right, compare `~/.cyrius/deps/sigil/<tag>/dist/sigil.cyr` with `lib/sigil.cyr` for the tag the lock
+names. patra is declared by libro alone.
 
 Each block needs `modules`, or it is not the dep it looks like (above).
 

@@ -312,7 +312,7 @@ fn agnostic_route_package_import_a(a, path: Str, body: Str, ctx): i64 {
     bayan_json_v_obj_set_a(a, obj, AGNOSTIC_JK_TOTAL, bayan_json_v_int_new_a(a, total));
     if (failed == 1) {
         bayan_json_v_obj_set_a(a, obj, AGNOSTIC_JK_ERROR, bayan_json_v_str_new_a(a,
-            str_from_a(a, "a write failed part-way; the keys listed went in and the rest did not")));
+            str_from_a(a, "a write failed: the keys listed went in, the next may have, and the rest did not")));
         return agnostic_response_json_a(a, HTTP_INTERNAL, obj);
     }
     return agnostic_response_json_a(a, HTTP_OK, _agnostic_def_stamp(a, obj));

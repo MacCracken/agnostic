@@ -31,6 +31,8 @@ outcome write discards them.**
   (`agnostic_ledger_is_final_token`: a `token` event with `complete: true` and string `task_id` and
   `token`). The refresh — what a poll and the collector run — keeps them once the ledger lock is
   released (`_agnostic_crew_keep_finals`), so the ledger and store locks are never held together.
+  *Note, 0.4.7:* a submit may read a crew that has ended ahead of the collector (ADR 0022). It writes
+  nothing, and leaves these on the ledger entry for the next refresh.
 - **Kept in one more table, under the same rules as the in-flight one.** `agnostic_crew_partial
   (crew_id, task_id, output TEXT)`, with no index, for the reason ADR 0013 gives: its live rows
   belong to the crews in flight, and an index would keep a tombstone for every task ever run.

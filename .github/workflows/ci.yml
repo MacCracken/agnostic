@@ -30,12 +30,16 @@ jobs:
         # the toolchain version — never hardcode it here. Read the pin and hand
         # it to the canonical upstream installer, which fetches + lays out
         # $HOME/.cyrius/{bin,lib}. Do NOT hand-roll curl+tar+cp.
+        #
+        # Downloaded, then run: piped into `sh`, a failed download is an empty script that exits 0,
+        # and the job stops at the next step, on a `cyrius` that is not there.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION (from cyrius.cyml pin)"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain matches the pin
@@ -62,11 +66,9 @@ jobs:
           echo "toolchain matches the pin"
 
       - name: Sync the pinned stdlib snapshot
-        # `lib sync --full` provisions ./lib/ from the pinned snapshot; `cyrius
-        # deps` only OVERLAYS [deps.NAME] on top. deps alone against an empty
-        # ./lib/ fails on the stdlib leaves each dep's dist/<pkg>.deps sidecar
-        # names, with an error claiming the module "is not in the cyrius
-        # stdlib" — which is false and sends you the wrong way.
+        # `lib sync --full` provisions ./lib/ from the pinned snapshot, and `cyrius deps`
+        # overlays [deps.NAME] on top. `deps` alone against an empty ./lib/ exits 0 with only
+        # part of it: 91 of the 122 entries at 6.7.24, and a lock short by as many files.
         run: cyrius lib sync --full
 
       - name: lib/ and cyrius.lock are what the tags resolve
@@ -164,20 +166,22 @@ jobs:
           echo "aarch64 OK — $(stat -c%s build/agnostic-aarch64) bytes"
 
       - name: Test
-        # ⚠ Print WHICH suite failed. `cyrius test` exits non-zero but does not
-        # name the failing .tcyr, so a bare invocation leaves you bisecting by
-        # hand. Capture the log and echo it on failure.
+        # The log runs to thousands of lines, so on a failure its FAIL lines are printed again at
+        # the end, the failing suite's name among them.
         #
-        # ⚠ GitHub runs `run:` under `bash -e`, so an unguarded failing pipeline
-        # aborts before the reporting can happen — hence the `|| rc=$?` guard.
+        # ⚠ `pipefail`. GitHub runs `run:` under `bash -e` without it, and a pipeline then ends as
+        # its last command does: `tee`'s 0. Through 0.4.6 this step had none, so it passed whatever
+        # the suites said. And under `-e` a failing pipeline ends the step before the reporting,
+        # hence the `|| rc=$?`.
         #
         # CYRIUS_DCE=1, so the suites test the shape that ships.
         run: |
+          set -o pipefail
           rc=0
           CYRIUS_DCE=1 cyrius test 2>&1 | tee /tmp/agnostic-test.log || rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "::error::test suite failed"
-            grep -aE "FAIL|failed|error" /tmp/agnostic-test.log | head -40
+            grep -a "FAIL" /tmp/agnostic-test.log | tail -40 || true
             exit "$rc"
           fi
           grep -aE "^[0-9]+ passed" /tmp/agnostic-test.log | tail -1
@@ -188,7 +192,7 @@ jobs:
         # reach the route handlers through the dispatcher.
         #
         # ⚠ A floor. A function entered says nothing of its branches, and `main` and real signals
-        # are what `Boot and probe` and `Load test` are for, and the 9 functions no suite enters
+        # are what `Boot and probe` and `Load test` are for, and the 12 functions no suite enters
         # are those. 95 sits under the 98% measured when the gate went in, so it catches a slide
         # without failing on a few new functions.
         timeout-minutes: 15
@@ -197,13 +201,12 @@ jobs:
       - name: Benchmarks
         # continue-on-error per first-party-standards.md:372 — bench numbers
         # vary by runner, so a regression here is signal, not a gate.
+        #
+        # Until 0.4.7 this asked `ls` for `benches/*.bcyr` as well as `tests/*.bcyr`, which fails when
+        # either has none, so it said "no benchmarks yet" and ran nothing.
         continue-on-error: true
-        run: |
-          if ! ls benches/*.bcyr tests/*.bcyr >/dev/null 2>&1; then
-            echo "no benchmarks yet"
-            exit 0
-          fi
-          cyrius bench
+        timeout-minutes: 15
+        run: cyrius bench
 
       - name: Upload binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

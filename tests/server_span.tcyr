@@ -269,6 +269,34 @@ fn test_crew_nests_under_the_request() {
     assert_eq(str_eq(_t_field(workflow, "traceId"), _t_field(server, "traceId")), 1, "one trace");
 }
 
+# A caller that says "not sampled" switches off its own spans, unless the operator says otherwise (0.4.7).
+fn test_inbound_setting() {
+    test_group("span/inbound-setting");
+    var tp = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\r\n";
+    assert_eq(_t_one(_t_req("GET", "/health", tp, "")), 0, "honour: a request not sampled records no span");
+
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RECORD);
+    var rec = _t_one(_t_req("GET", "/health", tp, ""));
+    assert_neq(rec, 0, "⭐ record: it does");
+    if (rec == 0) { agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_HONOUR); return 0; }
+    assert_eq(_t_is(rec, "traceId", "4bf92f3577b34da6a3ce929d0e0e4736"), 1, "in the caller's trace");
+    assert_eq(_t_is(rec, "parentSpanId", "00f067aa0ba902b7"), 1, "under the caller's span");
+    assert_eq(bayan_json_v_obj_get_by_cstr(rec, "links"), 0, "with no link");
+
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RESTART);
+    var own = _t_one(_t_req("GET", "/health", tp, ""));
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_HONOUR);
+    assert_neq(own, 0, "⭐ restart: it does");
+    if (own == 0) { return 0; }
+    assert_eq(_t_is(own, "traceId", "4bf92f3577b34da6a3ce929d0e0e4736"), 0, "in a trace of its own");
+    assert_eq(_t_field(own, "parentSpanId"), 0, "as its root");
+    var links = bayan_json_v_obj_get_by_cstr(own, "links");
+    assert_eq(bayan_json_v_arr_len(links), 1, "with one link");
+    var l = bayan_json_v_arr_get(links, 0);
+    assert_eq(_t_is(l, "traceId", "4bf92f3577b34da6a3ce929d0e0e4736"), 1, "⭐ to the caller's trace");
+    assert_eq(_t_is(l, "spanId", "00f067aa0ba902b7"), 1, "and its span");
+}
+
 # What the handler alone keeps on the global heap for `req` — not this suite's own copy of
 # the response, which `_t_send` makes.
 fn _t_cost(req) {
@@ -327,6 +355,7 @@ fn main() {
     test_unrouted();
     test_status_mapping();
     test_crew_nests_under_the_request();
+    test_inbound_setting();
     test_global_heap();
     _agnosai_telemetry_exporter = 0;
 

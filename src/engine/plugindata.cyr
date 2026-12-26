@@ -293,13 +293,14 @@ fn _agnostic_plugindata_put_locked(a, scope: Str, plugin: Str, key: Str, doc: St
     return AGNOSTIC_PDATA_CREATED;
 }
 
-# Delete the document under `key`. 1 when one was deleted, 0 when there was none.
+# Delete the document under `key`. 1 when one was deleted, 0 when there was none, -1 when the store
+# answered with an error, and the document may be there or not (0.4.7).
 fn agnostic_plugindata_delete(a, scope: Str, plugin: Str, key: Str): i64 {
     return agnostic_plugindata_delete_if(a, scope, plugin, key, 0);
 }
 
 # `agnostic_plugindata_delete` under an `If-Match` (an ETag, or `*`; 0 for none) — 0.1.9.
-# 1 deleted, 0 there was none, AGNOSTIC_PDATA_PRECONDITION when the condition did not hold.
+# 1, 0 or -1 as above, AGNOSTIC_PDATA_PRECONDITION when the condition did not hold.
 fn agnostic_plugindata_delete_if(a, scope: Str, plugin: Str, key: Str, if_match: Str): i64 {
     agnostic_store_lock();
     var r = AGNOSTIC_PDATA_PRECONDITION;
@@ -330,11 +331,11 @@ fn _agnostic_plugindata_delete_locked(a, scope: Str, plugin: Str, key: Str): i64
     patra_result_free(rs);
     if (exists == 0) { return 0; }
     var st = patra_prepare(db, "DELETE FROM agnostic_plugin_data WHERE dkey = ?");
-    if (st == 0) { return 0; }
+    if (st == 0) { return 0 - 1; }
     patra_bind_text(st, 0, str_data(dkey), str_len(dkey));
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return 0; }
+    if (rc != PATRA_OK) { return 0 - 1; }
     return 1;
 }
 

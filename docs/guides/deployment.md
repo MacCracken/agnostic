@@ -59,7 +59,8 @@ AGNOSTIC_BOOTSTRAP_PASSWORD=change-me-to-12-or-more
 # The proxy. Without this, every client shares the proxy's login limit.
 AGNOSTIC_TRUSTED_PROXIES=127.0.0.1
 
-# Your LLM gateway. Unset, crews run with placeholder output.
+# Your LLM gateway, hoosh 3.0.1 or newer, and the token it asks for. Unset, crews run with
+# placeholder output.
 AGNOSTIC_LLM_URL=http://127.0.0.1:8088
 AGNOSTIC_LLM_API_KEY=change-me
 

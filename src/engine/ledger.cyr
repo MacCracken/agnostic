@@ -65,7 +65,7 @@
 # that falls behind is told exactly how many it missed). `dropped_events` on the wire is
 # still their sum, as it has been since M2.
 
-# One submitted crew — 200 bytes.
+# One submitted crew — 208 bytes.
 enum AgnosticLedgerEntryOff {
     AGNOSTIC_LE_CREW_ID   = 0;
     AGNOSTIC_LE_NAME      = 8;
@@ -92,7 +92,15 @@ enum AgnosticLedgerEntryOff {
     AGNOSTIC_LE_UNFORWARD = 176;  # AGNOSTIC_UNFORWARDED_* bits: what its agents carry to no effect
     AGNOSTIC_LE_CHANNEL   = 184;  # the subscription, kept after `SUB` clears, for the bus to take back
     AGNOSTIC_LE_LIMBO     = 192;  # the next entry waiting for its readers to go (ADR 0034)
-    AGNOSTIC_LE_SIZE      = 200;
+    AGNOSTIC_LE_OWED      = 200;  # finished tasks' outputs read and not written yet, or 0 (0.4.7)
+    AGNOSTIC_LE_SIZE      = 208;
+}
+
+# One output an entry owes the store: the event that carries it, and the next.
+enum AgnosticLedgerOwedOff {
+    AGNOSTIC_LO_EV   = 0;
+    AGNOSTIC_LO_NEXT = 8;
+    AGNOSTIC_LO_SIZE = 16;
 }
 
 # The event type that carries a finished task's output (0.1.15, ADR 0019).
@@ -263,6 +271,7 @@ fn _agnostic_ledger_live_locked(e): i64 {
     if (agnostic_status_is_settled(load64(e + AGNOSTIC_LE_STATUS)) == 0) { return 1; }
     if (load64(e + AGNOSTIC_LE_SUB) != 0) { return 1; }
     if (load64(e + AGNOSTIC_LE_PENDING) != 0) { return 1; }
+    if (load64(e + AGNOSTIC_LE_OWED) != 0) { return 1; }
     return 0;
 }
 
@@ -273,6 +282,7 @@ fn _agnostic_ledger_evictable_locked(e): i64 {
     if (agnostic_status_is_terminal(load64(e + AGNOSTIC_LE_STATUS)) == 0) { return 0; }
     if (load64(e + AGNOSTIC_LE_SUB) != 0) { return 0; }
     if (load64(e + AGNOSTIC_LE_PENDING) != 0) { return 0; }
+    if (load64(e + AGNOSTIC_LE_OWED) != 0) { return 0; }
     return 1;
 }
 
@@ -564,6 +574,7 @@ fn agnostic_ledger_record_in(al, crew_id: Str, name: Str, sub, scope: Str, idem:
     store64(e + AGNOSTIC_LE_TARGET, target);
     store64(e + AGNOSTIC_LE_UNFORWARD, unforwarded);
     store64(e + AGNOSTIC_LE_LIMBO, 0);
+    store64(e + AGNOSTIC_LE_OWED, 0);
     if (idem != 0) { store64(e + AGNOSTIC_LE_IDEM, str_clone_a(al, idem)); }
     if (fprint != 0) { store64(e + AGNOSTIC_LE_FPRINT, str_clone_a(al, fprint)); }
 
@@ -1151,7 +1162,8 @@ fn _agnostic_ledger_doc_a(a, e): i64 {
 #
 # Failure is logged, not raised: a crew that ran correctly should not be reported as failed
 # because the disk was full. What it costs is that the crew answers `interrupted` after a
-# restart, as its in-flight row is still there — true rather than wrong (ADR 0013).
+# restart, as its in-flight row is still there — true rather than wrong (ADR 0013) — unless
+# the outcome is in the file after all, which it then answers (`store.cyr`).
 #
 # ⚠ **Not a transaction.** One costs 31.5 ms here against 11.5 ms for the separate writes, on
 # every crew, to protect a stop between two of them. The start-up sweep repairs that instead
@@ -1165,7 +1177,7 @@ fn _agnostic_ledger_persist(a, e): i64 {
     if (row == 0) { return 0; }
     var r = agnostic_crews_save_row(row, doc);
     if (r == 0) {
-        agnostic_log_kv_str(SK_ERROR, "could not store a crew's outcome", 32,
+        agnostic_log_kv_str(SK_ERROR, "a crew's outcome may not be stored", 34,
           "crew_id", 7, agnostic_ledger_crew_id(e));
     }
     return r;
@@ -1179,7 +1191,7 @@ fn _agnostic_ledger_persist(a, e): i64 {
 # Allocates nothing of its own: every string is the entry's or interned. Takes no ledger lock
 # across the store — the accessors take and release it, as `_agnostic_ledger_persist`
 # does. Returns `agnostic_crews_mark_inflight`'s answer (1 written, 2 already finished,
-# 0 not written), or 0 for a null entry or when no database is open.
+# 0 when the write failed), or 0 for a null entry or when no database is open.
 fn agnostic_ledger_mark_inflight(e): i64 {
     if (e == 0) { return 0; }
     if (agnostic_store_is_open() == 0) { return 0; }
@@ -1394,6 +1406,53 @@ fn agnostic_ledger_drain_a(a, e, finals): i64 {
     if (closed == 1) { store64(e + AGNOSTIC_LE_SUB, 0); }
     mutex_unlock(_agnostic_ledger_mutex);
     return taken;
+}
+
+# Leave `finals`, the events a drain collected, on entry `e` for its next refresh to write (0.4.7). For
+# a reader that may not write to the store. The entry stays live until they are taken, so the
+# collector comes back for them. In the crew's own arena, and built before the lock is taken: how many
+# were left.
+fn agnostic_ledger_owe_finals(e, finals): i64 {
+    if (e == 0 || finals == 0) { return 0; }
+    var al = default_alloc();
+    var spec = load64(e + AGNOSTIC_LE_SPEC);
+    if (spec != 0) { al = agnosai_crew_alloc(spec); }
+    var first: i64[1];
+    store64(&first, 0);
+    var last = &first;
+    var n = 0;
+    while (n < vec_len(finals)) {
+        var o = alloc_via(al, AGNOSTIC_LO_SIZE);
+        if (o == 0) { break; }
+        store64(o + AGNOSTIC_LO_EV, vec_get(finals, n));
+        store64(o + AGNOSTIC_LO_NEXT, 0);
+        store64(last, o);
+        last = o + AGNOSTIC_LO_NEXT;
+        n = n + 1;
+    }
+    if (n == 0) { return 0; }
+    mutex_lock(_agnostic_ledger_mutex);
+    var end = e + AGNOSTIC_LE_OWED;
+    while (load64(end) != 0) { end = load64(end) + AGNOSTIC_LO_NEXT; }
+    store64(end, load64(&first));
+    mutex_unlock(_agnostic_ledger_mutex);
+    return n;
+}
+
+# Take what entry `e` owes into `finals`, a vec in `a`, oldest first. How many.
+fn agnostic_ledger_take_owed_a(a, e, finals): i64 {
+    if (e == 0) { return 0; }
+    mutex_lock(_agnostic_ledger_mutex);
+    var o = load64(e + AGNOSTIC_LE_OWED);
+    store64(e + AGNOSTIC_LE_OWED, 0);
+    mutex_unlock(_agnostic_ledger_mutex);
+    var n = 0;
+    while (o != 0) {
+        vec_push_a(a, finals, load64(o + AGNOSTIC_LO_EV));
+        o = load64(o + AGNOSTIC_LO_NEXT);
+        n = n + 1;
+    }
+    return n;
 }
 
 # 1 the first time the entry is finished with the engine: terminal, with its subscription closed,

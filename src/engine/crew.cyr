@@ -383,16 +383,18 @@ fn agnostic_engine_init(cfg): i64 {
     if (url != 0) {
         agnosai_orchestrator_with_llm_url(o, url, agnostic_config_llm_api_key(cfg));
         # The inference call's ceilings (0.1.14; agnosai 2.1.6 gave the call any). Unset keeps
-        # agnosai's: connect 10 s, each read or write 300 s, the exchange 600 s. A shorter
-        # exchange bounds the other two with it. Mount time: the block is read lock-free.
+        # agnosai's: connect 10 s, and 660 s for each read or write and for the exchange. A
+        # shorter exchange bounds the connect with it. Mount time: the block is read lock-free.
+        #
+        # ⚠ A read waits as long as the exchange (0.4.7). The gateway sends no byte of an answer
+        # until it has all of it, so the 300 s a read was held to here through 0.4.6 gave up on
+        # any answer that took longer, whatever ceiling was set.
         var llm_secs = agnostic_config_llm_timeout_secs(cfg);
         if (llm_secs > 0) {
             var total_ms = llm_secs * 1000;
-            var io_ms = 300000;
-            if (io_ms > total_ms) { io_ms = total_ms; }
             var connect_ms = 10000;
             if (connect_ms > total_ms) { connect_ms = total_ms; }
-            agnosai_hoosh_set_timeouts(connect_ms, io_ms, total_ms);
+            agnosai_hoosh_set_timeouts(connect_ms, total_ms, total_ms);
         }
     } else {
         # ⚠ **A placeholder run is indistinguishable from a real one by its
@@ -408,6 +410,12 @@ fn agnostic_engine_init(cfg): i64 {
         # response for the client.
         sakshi_warn("no AGNOSTIC_LLM_URL configured: crews will run with placeholder task output", 75);
     }
+
+    if (_agnostic_unread_mutex == 0) { _agnostic_unread_mutex = mutex_new(); }
+    if (_agnostic_unread_arena == 0) {
+        _agnostic_unread_arena = arena_allocator_growable(AGNOSTIC_UNREAD_ARENA_BYTES);
+    }
+    if (_agnostic_unread_mutex == 0 || _agnostic_unread_arena == 0) { return 0; }
 
     agnostic_ledger_init();
     # The scratch `?explain=selection` scores in (0.1.14, ADR 0016). Not fatal: without it
@@ -541,6 +549,8 @@ fn agnostic_crew_submit_owned_a(a, r, out_entry, scope: Str, idem: Str, fprint: 
         sub = agnosai_event_bus_subscribe_a(al, _agnostic_event_bus, crew_id);
     }
 
+    # The submit below evicts crews that ended unread, when there are enough of them.
+    _agnostic_engine_make_room();
     var assigned = agnosai_orchestrator_submit_crew(_agnostic_orchestrator, spec);
 
     var entry = agnostic_ledger_record_in(al, crew_id, agnostic_crew_req_name(r), sub, scope, idem, fprint,
@@ -567,12 +577,13 @@ fn agnostic_crew_submit_owned_a(a, r, out_entry, scope: Str, idem: Str, fprint: 
 
     # Durable from here on: a restart before its outcome is written answers
     # `interrupted`, not 404 (0.1.13, ADR 0013). A write that fails is logged, not
-    # raised — the rule `_agnostic_ledger_persist` follows: the crew runs, and only a
-    # restart before it ends loses it, as every crew was lost before 0.1.13.
+    # raised — the rule `_agnostic_ledger_persist` follows: the crew runs. If its row is
+    # not in the file, a restart before it ends loses it, as every crew was lost before
+    # 0.1.13; if it is after all (`store.cyr`), that crew is `interrupted` like any other.
     if (agnostic_ledger_mark_inflight(entry) == 0) {
         if (agnostic_store_is_open() == 1) {
             agnostic_log_kv_str(SK_ERROR,
-              "crew accepted but not recorded as in flight; a restart before it ends loses it", 78,
+              "a crew may not be recorded as in flight; if it is not, a restart before it ends loses it", 88,
               "crew_id", 7, crew_id);
         }
     }
@@ -600,7 +611,7 @@ var AGNOSTIC_INFLIGHT_DOC_BYTES  = 65536;
 # `crew_id=…`) — outside the store lock, as every append is. A crew whose outcome is
 # already stored (the process stopped between the two writes) keeps it, and its row is
 # only deleted. A write that fails is logged and its row kept, so the next start
-# retries it; nothing else reads the row meanwhile.
+# writes the outcome, or finds it there (`store.cyr`); nothing else reads the row meanwhile.
 #
 # ⚠ It assumes one agnostic process per database file: a second process on the same
 # file would sweep the first one's live crews (ADR 0013, docs/architecture/001).
@@ -625,14 +636,19 @@ fn agnostic_crews_interrupt_inflight(): i64 {
         # What its finished tasks answered while it ran (0.1.15, ADR 0019), as results.
         var doc = agnostic_crew_interrupted_doc_with_a(da, row, now, _agnostic_crew_finished_results_a(da, id));
         if (doc != 0) { rc = agnostic_crews_interrupt_row(row, doc); }
-        if (rc == 1) {
+        # A failed write whose outcome is in the file all the same (`store.cyr`): the crew answers
+        # `interrupted` from now on, and the next start finds that and records nothing. So its
+        # audit entry is written here (0.4.7).
+        var ended = rc;
+        if (rc == 0 && agnostic_crews_doc_a(da, id) != 0) { ended = 1; }
+        if (ended == 1) {
             agnostic_audit_record(SEV_WARNING, AGNOSTIC_AUDIT_SRC, str_from("crew.interrupted"),
               agnostic_audit_detail("crew_id", id));
             written = written + 1;
         }
         if (rc == 0) {
             agnostic_log_kv_str(SK_ERROR,
-              "could not record an interrupted crew; it is retried at the next start", 69,
+              "an interrupted crew may not be recorded; the next start looks at it again", 73,
               "crew_id", 7, id);
         }
         i = i + 1;
@@ -726,19 +742,89 @@ fn agnostic_crew_refresh_a(a, entry, crew_id: Str): i64 {
 #
 # ⚠ **Apart from the write, on purpose (0.2.2, ADR 0022).** A crew's outcome costs about 11.5 ms of
 # fsync, so a sweep doing both managed about 50 crews a second. At 200/s the registry reached the
-# engine's cap in 5 s and lost crews regardless. This half is memory, so a sweep always keeps up.
+# engine's cap in 5 s and lost crews regardless. What this half writes is the outputs of tasks that
+# finished since the last look, one store write each.
 fn agnostic_crew_collect_a(a, entry, crew_id: Str): i64 {
     # The outputs finished tasks sent while the crew runs (0.1.15, ADR 0019): collected under
     # the ledger lock, kept below once it is released — never the two locks at once.
     var finals = vec_new_a(a);
+    agnostic_ledger_take_owed_a(a, entry, finals);
+    _agnostic_crew_read_a(a, entry, crew_id, finals);
+    _agnostic_crew_keep_finals(crew_id, finals);
+    return entry;
+}
+
+# `agnostic_crew_collect_a` without its writes: what finished tasks answered goes into `finals`, a vec
+# in `a`, for the caller to keep. It is memory.
+fn _agnostic_crew_read_a(a, entry, crew_id: Str, finals): i64 {
     agnostic_ledger_drain_a(a, entry, finals);
     _agnostic_crew_observe_a(a, entry, crew_id);
     if (agnostic_status_is_terminal(agnostic_ledger_status(entry)) == 1) {
         agnostic_ledger_drain_a(a, entry, finals);
     }
     _agnostic_crew_retire_a(a, entry, crew_id);
-    _agnostic_crew_keep_finals(crew_id, finals);
     return entry;
+}
+
+# Read a crew that has ended, and leave the store alone: what its tasks answered is owed on the entry,
+# and the next refresh writes it. A crew that has not ended is left as it is. 1 when it was read.
+fn _agnostic_crew_take_ended_a(a, entry, crew_id: Str): i64 {
+    var state = agnosai_orchestrator_crew(_agnostic_orchestrator, crew_id);
+    if (state == 0) { return 0; }
+    var status = agnostic_crew_status_from_engine(agnosai_crew_state_status(state));
+    if (agnostic_status_is_terminal(status) == 0) { return 0; }
+    var finals = vec_new_a(a);
+    _agnostic_crew_read_a(a, entry, crew_id, finals);
+    agnostic_ledger_owe_finals(entry, finals);
+    return 1;
+}
+
+# How many crews may have ended in the engine unread before a submit reads them itself. Half of the
+# 1000 its registry evicts at, so the rest is room for the crews of requests already past the check.
+var AGNOSTIC_ENGINE_UNREAD_MAX = 500;
+
+# One submit reads for all the others, in an arena of its own. A request's would keep what it grew by.
+var _agnostic_unread_mutex = 0;
+var _agnostic_unread_arena = 0;
+var AGNOSTIC_UNREAD_ARENA_BYTES = 262144;
+
+# How many crews in the engine's registry may have ended unread: all but those waiting for a turn. The
+# engine does not say which of the rest still run, so those count too.
+fn _agnostic_engine_unread(): i64 {
+    var waiting = agnosai_orchestrator_crews_queued(_agnostic_orchestrator);
+    return agnosai_orchestrator_crew_count(_agnostic_orchestrator) - waiting;
+}
+
+# Before a crew is submitted: read the crews that have ended in the engine, when enough may be waiting
+# to be read. 1 when it did (0.4.7, ADR 0022).
+#
+# ⛔ **The collector alone lost crews.** It is up to 350 ms from one look at the engine to the next, and
+# the engine's registry evicts at 1000 ended. At 3,400 crews a second and more, 1,502 to 2,105 of 5,400
+# went unread: each answered `unknown`, and `interrupted` after a restart, though it had completed. Only
+# a submit evicts, so a submit is where to look first, however late the collector is.
+#
+# ⚠ **It writes nothing.** A request would wait here for other crews' syncs, one for each task they
+# finished. It costs two counts, and past the mark a walk of the ledger. Submits that come meanwhile
+# wait for it and find nothing left to do. The caller holds a bracket, as every request does.
+fn _agnostic_engine_make_room(): i64 {
+    if (_agnostic_engine_unread() < AGNOSTIC_ENGINE_UNREAD_MAX) { return 0; }
+    var did = 0;
+    mutex_lock(_agnostic_unread_mutex);
+    if (_agnostic_engine_unread() >= AGNOSTIC_ENGINE_UNREAD_MAX) {
+        var a = _agnostic_unread_arena;
+        var live = agnostic_ledger_live_entries_a(a);
+        if (live != 0) {
+            var n = vec_len(live);
+            for (var i = 0; i < n; i = i + 1) {
+                var e = vec_get(live, i);
+                _agnostic_crew_take_ended_a(a, e, agnostic_ledger_crew_id(e));
+            }
+        }
+        reset_via(a);
+        did = 1;
+    }
+    mutex_unlock(_agnostic_unread_mutex);
+    return did;
 }
 
 # Latch what the engine's registry says about a crew now: rungs 2 to 4 above.
@@ -766,7 +852,8 @@ fn _agnostic_crew_observe_a(a, entry, crew_id: Str): i64 {
 # 2.2.3 that eviction took every finished crew at once, read or not, and 1,300 crews at 190/s lost
 # 885. Its 2.2.4 evicts oldest-first down to 900 (its ADR 026), which is a backstop and not a
 # guarantee for a reader that falls behind. A crew retired here is one the ledger already holds, so
-# the registry stays at the crews still running and the eviction never fires.
+# the registry stays at the crews still running, and a submit reads the rest before it can evict them
+# (`_agnostic_engine_make_room`).
 #
 # The claim waits for the subscription to close, and agnosai removes that channel after it stores
 # the final state, so `forget_crew` does not refuse a crew that got this far. A crew eviction took

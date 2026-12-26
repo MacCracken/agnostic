@@ -36,6 +36,7 @@ fn _t_mount_cfg() {
     store64(c + AGNOSTIC_CFG_AUTH_MODE, AGNOSTIC_AUTH_OFF);
     store64(c + AGNOSTIC_CFG_DB_PATH, str_from(_T_MDB));
     store64(c + AGNOSTIC_CFG_AUDIT_PATH, str_from(_T_MAUDIT));
+    store64(c + AGNOSTIC_CFG_OTEL_INBOUND, AGNOSAI_INBOUND_RECORD);
     return c;
 }
 
@@ -55,6 +56,8 @@ fn test_mount_initialises_crypto_on_the_main_thread() {
     sys_unlink(_T_MDB);
     sys_unlink(_T_MAUDIT);
     assert_neq(agnostic_serve_mount(_t_mount_cfg()), 0, "mount succeeds");
+    assert_eq(agnosai_telemetry_inbound(), AGNOSAI_INBOUND_RECORD,
+      "with the operator's word for a caller's trace in force");
     assert_eq(_t_crypto_settled(), 1,
       "and sigil's crypto thread state is settled on the main thread");
     assert_neq(_crypto_tls_inited, 1, "with no install left half-done");
@@ -354,8 +357,8 @@ fn test_an_oversized_request_reuses_its_arena() {
     }
     assert_eq(alloc_used() - settled, 0, "and the same request after it keeps nothing");
 
-    # ⭐ The pattern that defeated a smaller arena: each body a little larger than the last. A chunk
-    # too small for the next allocation is not looked at again, so each kept a chunk of its own.
+    # ⭐ The pattern that defeated a smaller arena, until cyrius 6.7.19: each body a little larger than the
+    # last. A chunk too small for the next allocation was not looked at again, so each kept one of its own.
     var grew = 0;
     var body = agnostic_config_max_body(c) - 4096;
     round = 0;
@@ -368,6 +371,18 @@ fn test_an_oversized_request_reuses_its_arena() {
         round = round + 1;
     }
     assert_eq(grew, 0, "⭐ and bodies that each grow by 16 B keep nothing either");
+
+    # Nor do answers, which no cap holds under the arena's size (0.4.7).
+    grew = 0;
+    round = 0;
+    while (round < 64) {
+        var had = alloc_used();
+        alloc_via(ar, size + 16 + round * 16);
+        reset_via(ar);
+        if (round > 0) { grew = grew + (alloc_used() - had); }
+        round = round + 1;
+    }
+    assert_eq(grew, 0, "⭐ and answers over the arena that each grow by 16 B share one more chunk");
 }
 
 # 1 when `path` is readable and writable by its owner alone.
@@ -384,6 +399,12 @@ fn test_what_mount_restricts() {
     var o = agnostic_serve_options(_t_mount_cfg());
     assert_eq(sandhi_server_options_get_request_ms(o), AGNOSTIC_DEFAULT_REQUEST_MS,
       "a connection gets the request budget, not sandhi's 60 s");
+    assert_eq(sandhi_server_options_get_max_conns_per_peer(o), 0,
+      "one address holds as many as it likes, as all clients may be one behind a proxy");
+    var capped = _t_mount_cfg();
+    store64(capped + AGNOSTIC_CFG_PEER_CONNS, 3);
+    assert_eq(sandhi_server_options_get_max_conns_per_peer(agnostic_serve_options(capped)), 3,
+      "⭐ unless the operator says how many");
     assert_eq(_t_owner_only(_T_MDB), 1, "the database is its owner's alone");
     assert_eq(_t_owner_only(_T_MAUDIT), 1, "and so is the audit trail");
 }

@@ -115,7 +115,7 @@ def main():
     bad = []
     paths = (sorted(glob.glob("src/**/*.cyr", recursive=True))
              + sorted(glob.glob("tests/*.tcyr"))
-             + sorted(glob.glob("benches/*.bcyr")))
+             + sorted(glob.glob("tests/*.bcyr")))
     for p in paths:
         check(p, bad)
     if bad:

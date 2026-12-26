@@ -40,9 +40,8 @@
 #
 # ## One table, one index, one database
 #
-# Shares `src/engine/store.cyr`'s handle with the definition table. patra allows
-# 63 tables and exactly **one index each**, so `crew_id` gets it — the only
-# column anything looks up by.
+# Shares `src/engine/store.cyr`'s handle with the definition table. `crew_id` is indexed,
+# the only column anything looks this table up by.
 #
 # ⚠ `cname` is a patra STR, so it holds **at most 255 bytes** of the name, cut on a
 # character (0.1.13). Nothing reads it: the listing reads the index's `cname` and a
@@ -61,13 +60,13 @@ var AGNOSTIC_CREW_CNAME_MAX = 255;
 
 # ## The crew index — what the listing reads (0.1.9)
 #
-# `GET /api/v1/crews` lists a tenant's crews, and the outcome table cannot serve it: its
-# one index is `crew_id`, and its rows hold the whole outcome document. So each terminal
+# `GET /api/v1/crews` lists a tenant's crews, and the outcome table cannot serve it: it is
+# indexed on `crew_id`, and its rows hold the whole outcome document. So each terminal
 # crew also gets one small row here — who it belongs to, its name and status, when it
 # was accepted, started and finished, how many tasks, the engine mode, tokens and cost —
-# indexed on `scope`, the column the listing selects by. patra answers an index lookup
-# matching 1024 rows or more by scanning instead, so a tenant with many crews costs a
-# scan, never a truncated answer.
+# indexed on `scope`, the column the listing selects by, and on `submitted`, the order it
+# lists in (0.4.7). patra answers an index lookup matching 1024 rows or more by other
+# means, so a tenant with many crews costs more, never a truncated answer.
 #
 # Written beside the outcome row, under the same lock, once. A crew persisted before
 # 0.1.9 has no index row: it is not listed, though `GET /crews/{id}` still answers it.
@@ -76,6 +75,11 @@ var AGNOSTIC_CREW_IDX_TABLE_SQL =
 "CREATE TABLE agnostic_crew_index (crew_id STR, scope STR, cname TEXT, cstatus INT, \
 submitted INT, started INT, finished INT, ntasks INT, mode STR, tokens INT, cost INT)";
 var AGNOSTIC_CREW_IDX_INDEX_SQL = "CREATE INDEX ON agnostic_crew_index (scope)";
+
+# The newest crews first (0.4.7). A named index stands beside the unnamed one, where a second
+# unnamed one would replace it. ⚠ **One way**: patra before 1.17.0 does not open a database that
+# has one, so agnostic 0.4.5 and older do not.
+var AGNOSTIC_CREW_IDX_NEWEST_SQL = "CREATE INDEX agnostic_crew_newest ON agnostic_crew_index (submitted)";
 
 # What the crew was pointed at (0.4.0, ADR 0029), so a listing and a report can say what was tested.
 # TEXT, as a target runs to 2048 bytes and a patra STR to 255. A row from before it reads empty.
@@ -150,6 +154,7 @@ fn agnostic_crews_ensure(): i64 {
     if (agnostic_store_ensure(AGNOSTIC_CREW_INDEX_SQL) == 0) { return 0; }
     if (agnostic_store_ensure(AGNOSTIC_CREW_IDX_TABLE_SQL) == 0) { return 0; }
     if (agnostic_store_ensure(AGNOSTIC_CREW_IDX_INDEX_SQL) == 0) { return 0; }
+    if (agnostic_store_ensure(AGNOSTIC_CREW_IDX_NEWEST_SQL) == 0) { return 0; }
     if (agnostic_store_ensure(AGNOSTIC_CREW_INFLIGHT_TABLE_SQL) == 0) { return 0; }
     if (agnostic_store_ensure(AGNOSTIC_CREW_PARTIAL_TABLE_SQL) == 0) { return 0; }
     if (agnostic_store_ensure(AGNOSTIC_CREW_IDX_TARGET_SQL) == 0) { return 0; }
@@ -220,9 +225,10 @@ fn _agnostic_crews_save_locked(crew_id: Str, name: Str, status, doc: Str): i64 {
     patra_finalize(st);
 
     # ⚠ A failed write must not read as success — the same rule the definition
-    # store follows. The caller counts the failure; the outcome is simply not
-    # durable, and after a restart the crew answers `interrupted` from its
-    # in-flight row (0.1.13), or 404 when it has none, rather than lie.
+    # store follows. The caller logs the failure. After a restart the crew answers
+    # `interrupted` from its in-flight row (0.1.13), or 404 when it has none, rather
+    # than lie, unless the row is in the file after all (`store.cyr`): then it answers
+    # that, and the sweep lists it, without the times and usage only this process knew.
     if (rc != PATRA_OK) { return 0; }
     return 1;
 }
@@ -376,7 +382,7 @@ fn _agnostic_crews_inflight_drop_locked(crew_id: Str): i64 {
 # ran is latched CANCELLED with no results, then takes the results of the tasks that
 # finished (`agnostic_ledger_latch`). Its status does not change, so neither does the
 # row's. A crew stored with no row yet (the first write failed) is written now instead.
-# Returns 1 when written; 0 when the status is not CANCELLED or a write failed.
+# Returns 1 when written; 0 when the status is not CANCELLED or the outcome's write failed.
 fn agnostic_crews_resave_row(row, doc: Str): i64 {
     agnostic_store_lock();
     var r = _agnostic_crews_resave_row_locked(row, doc);
@@ -399,17 +405,20 @@ fn _agnostic_crews_resave_row_locked(row, doc: Str): i64 {
     patra_bind_text(st, 1, str_data(crew_id), str_len(crew_id));
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return 0; }
+    var kept = 1;
+    if (rc != PATRA_OK) { kept = 0; }
     # The listing's tokens and cost, as the outcome now has them. As in the first write,
-    # the index row's own result does not change the answer.
+    # the index row's own result does not change the answer. Written after a failure too
+    # (0.4.7): the outcome may have them (`store.cyr`), nothing writes them again, and the
+    # crew used them either way.
     var si = patra_prepare(db, "UPDATE agnostic_crew_index SET tokens = ?, cost = ? WHERE crew_id = ?");
-    if (si == 0) { return 1; }
+    if (si == 0) { return kept; }
     patra_bind_int(si, 0, agnostic_crew_row_get(row, AGNOSTIC_CR_TOKENS));
     patra_bind_int(si, 1, agnostic_crew_row_get(row, AGNOSTIC_CR_COST));
     patra_bind_text(si, 2, str_data(crew_id), str_len(crew_id));
     patra_exec_prepared(db, si);
     patra_finalize(si);
-    return 1;
+    return kept;
 }
 
 # --- crews in flight (0.1.13, ADR 0013) ---------------------------------------
@@ -418,7 +427,8 @@ fn _agnostic_crews_resave_row_locked(row, doc: Str): i64 {
 # accepted (epoch ms), how many tasks (-1 when not known), the engine mode, the
 # process's wire spelling and its target (each Str may be 0). Returns 1 when written; 2 when the crew
 # already has a stored outcome — it finished before this ran — and nothing was written;
-# 0 when there is no database or the write failed.
+# 0 when there is no database or the write failed, and the row may be in the file even so
+# (`store.cyr`): it is then read, and deleted, like any other.
 #
 # ⚠ "Already stored?" and the insert are one step under the store lock, and the outcome
 # write deletes the row under the same lock, so a crew that finishes first leaves no row.
@@ -703,10 +713,10 @@ fn _agnostic_crews_inflight_count_locked(): i64 {
 # the cursor would then step past the other for good. Rows that are read are always the first
 # ones in the listing's order, so a caller can tell a short page from a finished one.
 #
-# ⚠ **This does not end the scan** (0.2.3). patra reads every row of the scope and sorts them
-# before it cuts them: 55 ms at 10,000 rows, where the whole read cost 72 ms. What it saves is
-# the TEXT read and the copy of each row that does not reach the page. Only an index on recency
-# ends it, and that is patra's to give (roadmap, *Upstream*).
+# patra walks the index on `submitted` from its newest row, taking the scope's, until it has a page
+# (0.4.7). Through 0.4.6 it read and sorted every row of the scope for each. ⚠ A page the walk is far
+# from, deep in a history or of a status few crews have, still costs a scan: patra gives the walk up
+# after half the pages a scan reads, and scans.
 fn agnostic_crews_index_page_a(a, scope: Str, status, before_ms, n): i64 {
     agnostic_store_lock();
     var r = _agnostic_crews_index_page_locked_a(a, scope, status, before_ms, n);

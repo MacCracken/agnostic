@@ -43,6 +43,10 @@ was: libro 2.8.9 made both read paths parse on the calling thread — see `src/e
   store after this one opened are not seen until a restart (agnostic is the trail's only writer).
 - **Neutral** — When libro offers a ranged, allocator-aware read, this copy can go, and the route's
   shape — index, cursor, `oldest_held` — can stay.
+  *Note, 0.4.7:* libro 2.14.0 offers one, `patrastore_load_page_a`. It reads every row before the page
+  it answers, unless the store has the order index that libro 2.15.0 adds, which changes the file for
+  good. agnostic does not ask for that index, so the copy stays; whether it should is the user's
+  (roadmap, *Decisions awaiting the user*). The open fills the slots as it walks the trail.
 
 ## Alternatives considered
 

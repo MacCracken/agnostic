@@ -64,8 +64,12 @@ patch release; anything actively exploitable gets an out-of-band release.
 - `AGNOSTIC_TARGET_HOSTS` is what crews may name as a target, and it is compared by name: a listed name
   resolves to whatever DNS says. Name only what you may test. Unset, no crew may name a target.
 - One connection holds one worker while it is read, so as many idle sockets as workers stall the
-  server for `AGNOSTIC_REQUEST_MS` (15 s by default). A proxy that buffers requests removes this.
+  server for `AGNOSTIC_REQUEST_MS` (15 s by default). A proxy that buffers requests removes this. Without
+  one, set `AGNOSTIC_MAX_CONNS_PER_PEER` below `AGNOSTIC_WORKERS`, so that one address cannot hold them
+  all. It is off by default, because behind a proxy or a NAT many clients are one address.
 - With `AGNOSTIC_AUTH=off` the server refuses any bind but loopback.
+- A change answered with a 500 that says it "may not be stored" can hold all the same, and is then not in the audit
+  trail: a role, a password, a revoked key. Read the user or the key again after one.
 
 ## What Does Not
 

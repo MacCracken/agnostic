@@ -2,6 +2,9 @@
 
 **Status**: Accepted
 **Date**: 2026-11-05
+**Note**: cyrius 6.7.19 closed the last consequence below. An arena looks again at every chunk it has, and doubles what it
+adds, so sizes that keep rising past the body cap share a few chunks and no longer keep one each (`serve/arena-grows`, since
+0.4.7). The floor on a worker's arena stays: a body is then one chunk.
 
 ## Context
 

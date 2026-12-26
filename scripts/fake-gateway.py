@@ -13,8 +13,9 @@ real socket, and what it says depends on what the task asked for, by a word in t
                       that takes neither (agnostic's own, 0.4.6) is sent the arguments ARGS holds for it
   anything else `{"verdict":"pass"}`
 
-`GET /v1/models` lists one model and `/v1/models/catalog` is a 404, as an older gateway answers: a
-crew whose agents name no model reads the list, and agnosai picks from it.
+`GET /v1/models/catalog` lists one model, a chat model that takes tools, in the form hoosh 3.0.1
+writes. A crew whose agents name no model reads it, and agnosai picks from it. Any other path is a
+404, `/v1/models` too: agnosai fell back to that list through 2.8.7 and does not since 2.9.0.
 
 Usage: scripts/fake-gateway.py PORT
 """
@@ -59,10 +60,13 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         return {"id": "call_1", "type": "function", "function": {"name": asked.group(1), "arguments": arguments}}
 
     def do_GET(self):
-        if self.path != "/v1/models":
+        if self.path != "/v1/models/catalog":
             self.send_error(404)
             return
-        self.send(json.dumps({"object": "list", "data": [{"id": "fake-model", "owned_by": "fake"}]}).encode())
+        self.send(json.dumps({"object": "list", "data": [
+            {"id": "fake-model", "object": "model", "owned_by": "fake", "source": "live",
+             "routes": ["http://127.0.0.1"], "kind": "chat", "capabilities": {"tools": True}},
+        ]}).encode())
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

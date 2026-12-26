@@ -9,6 +9,7 @@
 #      the credential in the environment must not be a standing backdoor.
 include "src/app.cyr"
 include "tests/support/tmp.cyr"   # scratch paths under $TMPDIR (0.1.15)
+include "tests/support/storefail.cyr"
 
 var _T_LRDB = _tt_tmp_path("loginroute-suite");
 var _T_LRAUDIT = _tt_tmp_path("loginroute-suite-audit");
@@ -270,6 +271,11 @@ fn test_bootstrap() {
       "and one under twelve characters, since nothing can rotate it yet");
     assert_eq(agnostic_users_count(), 0, "with nothing written");
     assert_eq(agnostic_auth_bootstrap_a(a, 0, str_from(_T_BOOT_PW)), 0, "and a null email");
+    _tf_syncs_fail(1, 0);
+    assert_eq(agnostic_auth_bootstrap_a(a, str_from("root@example.com"), str_from(_T_BOOT_PW)), 0,
+      "⭐ and one the store may not have kept is 0 as well, on which the server does not start");
+    _tf_syncs_fail(0, 0);
+    agnostic_users_reset();
 
     # And the bootstrapped account can actually log in.
     var buid = agnostic_auth_bootstrap_a(a, str_from("root@example.com"), str_from(_T_BOOT_PW));

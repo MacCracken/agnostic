@@ -13,15 +13,16 @@ This build carries four:
 | **Swarm Command** (`swarm`) | an RTS-style map of a swarm — simulated, estimated, or a live crew | `mixed` |
 | **Crews** (`crews`) | every crew in your tenant: filter by status, a crew's plan, live progress, results and cost; cancel; start one by who it needs, and ask which preset fits | `live` |
 | **Library** (`library`) | the preset crews built in, and the agent definitions stored here — create, edit, delete, or save a preset's agent as one; compare versions and roll back; export and import a package | `live` |
-| **Audit trail** (`audit`) | whether the audit chain verified, what was dropped, and its newest entries — administrators only | `live` |
+| **Audit trail** (`audit`) | whether the audit chain verified, what was dropped, and its newest entries — super administrators only | `live` |
 
 A view's state is in the URL — `/ui#plugin/crews?crew=<uuid>` opens that crew — so a link to it can
 be bookmarked or shared; it opens only where that view is switched on.
 
 ## Switch a plugin on
 
-Every plugin starts **off**. Switching one needs the **admin** role, applies to the whole
-deployment, survives a restart, and is recorded in the audit trail.
+Every plugin starts **off**. Switching one needs the **super_admin** role, applies to the whole
+deployment, survives a restart, and is recorded in the audit trail. A **500** means the store could not
+confirm the change: read the plugin again. It may hold, and is then not recorded.
 
 - **From the WebGUI:** Settings → Plugins → flip the switch. With `AGNOSTIC_AUTH=required` the shell
   asks you to sign in first.
@@ -201,7 +202,8 @@ outlive the plugin being switched off.
 
 A key is `[a-z0-9][a-z0-9._-]*`, at most 64 characters; a document is one JSON object of at most
 **32 KiB**; a plugin keeps at most **256** documents per tenant. Reading is READ, writing is WRITE;
-writes and deletes are audited.
+writes and deletes are audited. A **500** on a PUT or DELETE means the store could not confirm it: read the
+document again to see whether it landed. It is not audited, even when it did.
 
 **Revisions (0.1.9).** Every document has an ETag (`"<16 hex>"`, from its bytes). Send it back as
 `ifMatch` with a PUT or DELETE and the write happens only if nobody changed the document since you read

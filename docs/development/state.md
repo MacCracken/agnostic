@@ -2,7 +2,12 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-21, at **0.4.6** — **cyrius 6.7.24 and agnosai 2.8.7**, and M6's first batch: eight tools that
+> Last refreshed: 2026-12-24, at **0.4.7** — **agnosai 2.9.1 and libro 2.15.0**, and what waited on them: crews that end
+> faster than the collector reads them are no longer lost, an audit append whose sync failed no longer breaks the trail, a
+> start keeps the newest 1,024 entries of the trail and no more, the newest crews are read from an index, and
+> `AGNOSTIC_MAX_CONNS_PER_PEER` and `AGNOSTIC_OTEL_INBOUND` are new. The gateway must be hoosh 3.0.1 or newer. Version,
+> Toolchain, Dependencies, Source, Tests, Persistence, Hardening and Next were refreshed then.
+> Before that, 2026-12-21, at **0.4.6** — **cyrius 6.7.24 and agnosai 2.8.7**, and M6's first batch: eight tools that
 > compute from what a call gives them, so 10 of the ledger's 38 resolve
 > ([ADR 0041](../adr/0041-a-qa-tool-computes-from-what-it-is-given.md)). A task's `risk: high` is kept and not forwarded,
 > the engine runs at most `AGNOSTIC_MAX_CONCURRENT_CREWS` crews at once, and the Crews view shows a task's tool calls.
@@ -134,7 +139,7 @@
 
 ## Version
 
-**0.4.6** — see `CHANGELOG.md`. **1.0.0** is the target cut, not 2.x. The Cyrius
+**0.4.7** — see `CHANGELOG.md`. **1.0.0** is the target cut, not 2.x. The Cyrius
 line is the first SemVer line — the Python line was CalVer (`2026.3.18`).
 
 ## Toolchain
@@ -143,12 +148,10 @@ line is the first SemVer line — the Python line was CalVer (`2026.3.18`).
   copies 124 stdlib files, and `cyrius deps --locked` answers that `lib/` and `cyrius.lock` are exactly what the tags
   resolve. What moved at each release is in `CHANGELOG.md`.
 
-⚠ **One pin is off its fold: libro's patra.** 6.7.24 folds **sigil 3.14.9**, **patra 1.17.3** and **bayan 1.11.7**.
-agnosai 2.8.7 declares that sigil, first, so the lock's sigil pin names the bytes `lib/` holds. libro 2.11.3, the newest,
-is on 6.7.18 and declares patra 1.16.6, and it is the first and only declaration of patra, so the lock pins 1.16.6's
-commit while `lib/patra.cyr` holds the fold's 1.17.3 (`cyrius deps` keeps the stdlib leaf, and `check-clean.sh` holds
-`lib/` to the snapshot). That is the case `docs/architecture/002` names; the fix is a libro release on 6.7.24, then a
-re-pin (roadmap, Upstream). libro's sigil 3.13.15 is a later declaration, and harmless.
+**Every pin is on its fold.** 6.7.24 folds **sigil 3.14.9**, **patra 1.17.3** and **bayan 1.11.7**, and libro 2.15.0, which
+resolves first, declares that sigil and that patra, so the lock's commits name the bytes `lib/` holds. agnosai 2.9.1 declares
+sigil 3.14.10, and so does its kavach 3.14.10. Both come later and are harmless. That is why `[deps.libro]` is first in the manifest
+since 0.4.7 ([002](../architecture/002-the-dependency-pins.md)).
 
 ⚠ **The pin and the dep tags move TOGETHER.** `cyrius deps` resolves a declared
   dep's dist on top of the `lib sync --full` snapshot, and `check-clean.sh` allows
@@ -175,14 +178,14 @@ order, the pin and the tags moving together) are in
 
 | dep | pin | how it arrives |
 |---|---|---|
-| `agnosai` | **2.8.7** | direct, `git` + `tag` + `modules` — pins every dep below |
-| `libro` | **2.11.3** | direct since 0.1.7 — the audit chain `src/engine/audit.cyr` calls; listed AFTER agnosai so agnosai's sigil wins the lock |
-| `bote` / `majra` | **3.8.15** / **2.13.0** | transitive via agnosai 2.8.7. Neither repo calls a bote function |
-| `kavach` / `tyche` | **3.14.9** / **1.2.2** | transitive via agnosai 2.8.7 |
-| `ai-hwaccel` | **2.5.6** | transitive via agnosai 2.8.7 |
-| `bhava` | **3.1.3** | transitive via agnosai 2.8.7 (since 2.7.0): the personality its scorer measures |
-| `sigil` | **3.14.9** (folded) | folded stdlib (`[deps].stdlib`); agnosai declares the same 3.14.9, libro 3.13.15 after it |
-| `patra` | **1.17.3** (folded) | folded stdlib (`[deps].stdlib`); libro declares 1.16.6, which the lock pins (above) |
+| `libro` | **2.15.0** | direct since 0.1.7 — the audit chain `src/engine/audit.cyr` calls; listed first, as its sigil is the fold (above) |
+| `agnosai` | **2.9.1** | direct, `git` + `tag` + `modules` — pins every dep below but the folds |
+| `bote` / `majra` | **3.9.0** / **2.13.1** | transitive via agnosai 2.9.1. Neither repo calls a bote function, and agnostic calls none of majra's |
+| `kavach` / `tyche` | **3.14.10** / **1.2.3** | transitive via agnosai 2.9.1 |
+| `ai-hwaccel` | **2.5.7** | transitive via agnosai 2.9.1. Not 2.6.0: a function of it has the name of one of patra's |
+| `bhava` | **3.1.3** | transitive via agnosai 2.9.1 (since 2.7.0): the personality its scorer measures |
+| `sigil` | **3.14.9** (folded) | folded stdlib (`[deps].stdlib`); libro declares the same |
+| `patra` | **1.17.3** (folded) | folded stdlib (`[deps].stdlib`); libro declares the same |
 
 `cyrius.lock` — **132 files locked, 10 commit pins** (every dep above). Every commit pin matches its tag on the GitHub
 remote.
@@ -200,20 +203,20 @@ a process kill with no diagnostic).
 
 **M4 complete; M5 complete; M6 started; M9 seeded (0.1.7) with a plugin platform
 (0.1.8), checked by the server and with a crew surface a UI can build on (0.1.9), and its views over
-the real surface (0.1.10)** — 63 files, 26,821 lines, 1,810 top-level definitions (0.4.6; 61 files, 24,580 and 1,670
-at 0.4.5), all `agnostic_*`-prefixed. None of it is generated since 0.4.4: `[embed]` compiles the presets, the pages,
+the real surface (0.1.10)** — 63 files, 27,183 lines, 1,839 top-level definitions (0.4.7; 63 files, 26,821 and 1,810
+at 0.4.6), all `agnostic_*`-prefixed. None of it is generated since 0.4.4: `[embed]` compiles the presets, the pages,
 the manifests and the permission vocabulary in as they stand (ADR 0039).
 
-**Tests: 43 suites, 4,526 assertions, 0 failed** (`cyrius test`, 0.4.6; 4,406 at 0.4.5), plus
-**121 JavaScript tests** (`scripts/check-webgui-js.sh`, Node 20+) — **and the
-same 43 suites natively on aarch64** (Raspberry Pi 4). Their counts match but for `crews_route`, 247 or 248
-from run to run, because two loops assert once per poll. Gates
+**Tests: 43 suites, 4,792 assertions, 0 failed** (`cyrius test`, 0.4.7; 4,526 at 0.4.6), plus
+**121 JavaScript tests** (`scripts/check-webgui-js.sh`, Node 20+). The count moves by one from run to run, because two
+loops in `crews_route` assert once per poll. **On aarch64 the 43 suites last ran natively at 0.4.6** (Raspberry
+Pi 4): at 0.4.7 twelve of them ran, under qemu. Gates
 green: `check-symbols.sh` (4 rules — Rule 4, the `lib/`↔`lib/` constant check, is evaluated per
 shipped target since 0.1.7), `check-clean.sh` (also `check-embedded.py`,
 which verifies every plugin's copy of the bridge client; the WebGUI's JavaScript; and,
 since 0.1.13, `check-skill.py`, the agent skill against the API schema, and `gen-api-schema.sh
 --check` on `build/agnostic` when nothing in `src/` or `cyrius.cyml` is newer than it), `deps
---verify` 120/0.
+--verify` 132/0.
 
 **M5 — identity and tenancy — is done.** `src/auth/` holds credential primitives
 (`crypto`), users and API keys (`store`), HS256 tokens (`jwt`), the static
@@ -361,10 +364,10 @@ The crew surface, and what each code means:
 | `GET /api/v1/agents/definitions/{key}` | 200 — with its revision, `etag` and an `ETag` header (0.1.15) · 404 · 422 |
 | `PUT /api/v1/agents/definitions/{key}` | 200 · 400 · 404 · **412** stale `If-Match` (0.1.15) · 422 |
 | `DELETE /api/v1/agents/definitions/{key}` | 200 · 404 · **412** stale `If-Match` (0.1.15) · 422 |
-| `GET /api/v1/audit` | 200 — count, the chain's verdict at open, appended, dropped; since 0.1.15 `verdict` (`intact` / `restarts` / `altered` / `unverified`), `breaks` and `break_count` — **ADMIN** |
-| `GET /api/v1/audit/entries` | 200 — the newest entries by index; `?limit=` `?before=` (0.1.10, ADR 0011) · 422 — **ADMIN** |
+| `GET /api/v1/audit` | 200 — count, the chain's verdict at open, appended, dropped; since 0.1.15 `verdict` (`intact` / `restarts` / `altered` / `unverified`), `breaks` and `break_count` — **SUPER** |
+| `GET /api/v1/audit/entries` | 200 — the newest entries by index; `?limit=` `?before=` (0.1.10, ADR 0011) · 422 — **SUPER** |
 | `GET /api/v1/plugins` | 200 — with the permission `catalogue` (0.1.9) — READ |
-| `PUT /api/v1/plugins/{id}` | 200 (`changed` true/false) · 400 · 404 · 422 · 500 — **ADMIN** |
+| `PUT /api/v1/plugins/{id}` | 200 (`changed` true/false) · 400 · 404 · 422 · 500 — **SUPER** |
 | `GET /api/v1/plugins/{id}/data` | 200 — keys, times, sizes, `scope` · 404 · 422 — READ |
 | `GET /api/v1/plugins/{id}/data/{key}` | 200 — the document, verbatim, with its `ETag` (0.1.9) · 404 · 422 — READ |
 | `PUT /api/v1/plugins/{id}/data/{key}` | **201** · 200 · 400 · 404 · **412** (0.1.9) · 413 · 422 · **507** — WRITE |
@@ -481,7 +484,7 @@ and carries query strings, revisions and idempotency keys. Plugin documents have
   kinds the role uses), and each task the same `domain` and `required_tools`, so the engine gives
   each task to its role's agent; a preset roster sends none.
 - **Every plugin starts OFF.** The switch is `plugin.<id>.enabled` in the settings table;
-  it survives a restart, flipping it is ADMIN, and only a real change is audited. A plugin's
+  it survives a restart, flipping it is SUPER, and only a real change is audited. A plugin's
   documents survive it being switched off.
 
 ⚠ **Pages are public; the API is not.** A browser navigation cannot carry a bearer token,
@@ -540,8 +543,17 @@ It is never built or shipped, and it is **not** a specification —
 
 ## Tests
 
-**43 suites, 4,526 assertions, 0 failed** (`cyrius test`, under the 6.7.24 pin, 0.4.6, 2026-12-21),
-with `CYRIUS_DCE=1` as CI runs them. `cyrius coverage --exec` reads 98%, 690 of 702 functions. 0.4.6's additions, the
+**43 suites, 4,792 assertions, 0 failed** (`cyrius test`, under the 6.7.24 pin, 0.4.7, 2026-12-25), with `CYRIUS_DCE=1` as
+CI runs them. `cyrius coverage --exec` reads 98%, 696 of 708 functions. 0.4.7's additions, the rules mutation-checked (85
+mutants, CHANGELOG [0.4.7]): in `tests/audit.tcyr` a sync that fails after its entry is stored, a damaged last hash, a
+trail that cannot be read and what an open keeps; `tenancy/newest-index`; `config/peer-conns`, `config/otel-inbound`,
+`trace/inbound` and `span/inbound-setting`; and in the boot probe the silent clients of audit S2. And a store whose syncs
+fail (`tests/support/storefail.cyr`): `definitions/failed-sync`, `webgui/switch-failed-sync`, `plugindata/failed-sync`,
+`identity/failed-sync`, `crewstore/failed-sync` and `crewstore/inflight-failed-sync`. And crews that end faster than the
+collector reads them: `crews/engine-cap-no-sweep` and `crews/room-owes`. Load-test step 9 waits for its gateway and sends
+1,200 crews, and step 8 measures on small pages. **CI's own Test step could not fail until 0.4.7, and its Benchmarks step
+ran none.**
+At 0.4.6: 43 suites and 4,526 assertions. Its additions, the
 rules mutation-checked (24 mutants, CHANGELOG [0.4.6]): `tests/qa_arith.tcyr` (90: the first batch's answers, refusals and
 heap bound), `config/max-crews`, `request/priority-risk`'s high risk, `tenancy/stored-bytes`'s document that is not UTF-8,
 two JavaScript tests over a task's tool calls, `crews/cancel-live`'s 200 cancels as crews end (its wait is caught only on
@@ -720,14 +732,14 @@ in this repo (`222`) and in agnosai (`8,038`) double-counted it.
 
 ## Dependency layout
 
-**agnosai 2.2.4** (`modules = ["dist/agnosai.cyr"]`), linked in-process rather
+**agnosai** (`modules = ["dist/agnosai.cyr"]`), linked in-process rather
 than called over HTTP. Everything crew/task/agent/scheduling-shaped lives there;
 Agnostic owns the product tier. Versions and pins: see the table under
 [Dependencies](#dependencies) above.
 
-`lib/` holds **120** `.cyr`: **113** from the 6.7.18 stdlib snapshot (`unicode/` included) plus 7 dep
-dists (`agnosai`, `bote-core`, `majra`, `ai-hwaccel`, `tyche`, `kavach`, `libro`).
-`deps --verify` 120/0. The compile set `check-lib-symbols.py` resolves is **50** modules. Since cyrius
+`lib/` holds **132** `.cyr`: **124** from the 6.7.24 stdlib snapshot (`unicode/` included) plus 8 dep
+dists (`agnosai`, `bote-core`, `majra`, `ai-hwaccel`, `tyche`, `kavach`, `libro`, `bhava`).
+`deps --verify` 132/0. The compile set `check-lib-symbols.py` resolves is **53** modules (0.4.7). Since cyrius
 6.6.18 a dep's `.deps` sidecar names only what its bundle needs. `assert` and `bench` are in `[test]
 stdlib` since 0.2.2.
 
@@ -748,7 +760,8 @@ Agnostic is built to stand on its own, not as a required layer.
 **P(-1) complete — 2026-08-20**, re-audited at M1, and **re-run in full on 2026-11-05 for 0.2.2**:
 [`2026-11-05-audit.md`](../audit/2026-11-05-audit.md) — 1 CRITICAL, 3 HIGH, 11 MEDIUM and 17 LOW, no
 authentication bypass and no memory corruption. All repaired but the listed open items: one mitigated
-(idle sockets), and the rest upstream. S3, S4 and S12b closed at 0.3.0, and S7 at 0.3.1.
+(idle sockets), and the rest upstream. S3, S4 and S12b closed at 0.3.0, S7 at 0.3.1, P2 at 0.4.2, and at 0.4.7 the
+idle sockets, for an operator who sets `AGNOSTIC_MAX_CONNS_PER_PEER`, and the audit open's memory.
 
 | Criterion | Status |
 |---|---|
@@ -764,9 +777,9 @@ authentication bypass and no memory corruption. All repaired but the listed open
 | views (0.1.10) | [ADR 0010](../adr/0010-views-link-through-the-shell-and-share-one-bridge-client.md): a navigate only to a view that is switched on, params in a fixed alphabet (`shell.test.mjs`); every plugin's bridge client verified byte for byte by the generator |
 | aarch64 (0.1.10) | every suite and the server run natively on a Raspberry Pi 4 before an aarch64 artifact ships |
 | request memory (0.2.2) | [ADR 0021](../adr/0021-request-arenas-grow-and-do-not-spill.md): a worker keeps its largest request and no more; `serve/arena-grows` holds it |
-| crew durability (0.2.2) | [ADR 0022](../adr/0022-a-finished-crew-leaves-the-engines-registry.md): a crew is read apart from its write, and a graceful stop drains the writes; `crews/engine-cap`, `crews/collect-apart` |
-| symbols | `check-symbols.sh` OK — 1,242 top-level definitions across 50 files, no duplicates, all prefixed (0.2.3; 1,235 at 0.2.2) |
-| request allocations (0.1.15) | `tests/request_alloc.tcyr`: every refusal arm, an authenticated read, a failed and a successful login, and an audited write keep 0 bytes of agnostic's own on the global heap; an audited request keeps only libro's entry (roadmap, Memory). Since 0.1.16 the serve adapter around dispatch too: `tests/server_span.tcyr` holds a request through the real handler to 0 B, with its span recorded or not. Since 0.1.17 a crew or definition body refused part-way, and the cycle check of an accepted one (`alloc/refused-bodies`) |
+| crew durability (0.2.2) | [ADR 0022](../adr/0022-a-finished-crew-leaves-the-engines-registry.md): a crew is read apart from its write, a submit reads the engine before it can evict (0.4.7), and a graceful stop drains the writes; `crews/engine-cap`, `crews/engine-cap-no-sweep`, `crews/collect-apart` |
+| symbols | `check-symbols.sh` OK — 1,839 top-level definitions across 63 files, no duplicates, all prefixed (0.4.7; 1,810 at 0.4.6) |
+| request allocations (0.1.15) | `tests/request_alloc.tcyr`: every refusal arm, an authenticated read, a failed and a successful login, and an audited write keep 0 bytes on the global heap (an audited request kept libro's entry, about 250 B, until 0.4.7). Since 0.1.16 the serve adapter around dispatch too: `tests/server_span.tcyr` holds a request through the real handler to 0 B, with its span recorded or not. Since 0.1.17 a crew or definition body refused part-way, and the cycle check of an accepted one (`alloc/refused-bodies`) |
 | server spans (0.1.16) | [ADR 0020](../adr/0020-each-request-records-an-http-server-span.md): one SERVER span per request when OTLP is on, under the request's own span id; a crew's `invoke_workflow` under it, in one trace; ten mutations in `tests/server_span.tcyr`, each failing by name |
 | one process per database (0.1.15) | mount claims `<db>.owner` with an exclusive `flock` before anything opens; `restart/one-process` holds a claim from a separate open and checks mount refuses and sweeps nothing |
 | security | CI `security` job clean |
@@ -889,12 +902,12 @@ if that changes the cache goes rather than gets patched.
 read, holds at most the name's first 255 bytes, cut on a character, since 0.1.13),
 the identity tables `agnostic_users`, `agnostic_apikeys` and `agnostic_tenants` (M5),
 `agnostic_settings (skey, sval)` (0.1.7), `agnostic_plugin_data` (0.1.8),
-`agnostic_crew_index` (0.1.9 — one row per terminal crew, indexed on `scope`, what the listing reads;
+`agnostic_crew_index` (0.1.9 — one row per terminal crew, indexed on `scope` and, since 0.4.7, on `submitted`, what the listing reads;
 `target` since 0.4.0), and
 `agnostic_crew_inflight` (0.1.13 — one status-less row per accepted crew with no outcome
 yet, ADR 0013; `target` since 0.4.0), and `agnostic_crew_partial` (0.1.15 — the output of each task the model answered,
-while its crew has no outcome, ADR 0019). patra allows exactly **one index per
-table** — `SCH_IDX_COL` is a single slot in the schema page — so each gets it on the
+while its crew has no outcome, ADR 0019). patra gives a table **one unnamed index**, and
+up to seven named ones beside it since 1.17.0. Each table has the unnamed one on the
 column everything looks up by, except `agnostic_crew_inflight` and `agnostic_crew_partial`, which
 have **none on purpose**: their live rows belong only to the crews in flight, so a delete scans a
 few pages, where an index would keep a tombstone per crew or task ever run until VACUUM. The audit chain has its own file: `patrastore_open`
@@ -967,10 +980,10 @@ Dependencies above): patra 1.13.10 stopped `patra_init` stomping the host's log 
 See [`roadmap.md`](roadmap.md), whose *Release plan* sequences 0.2.x to 0.5.x and holds every gap the
 parity review found. `python-port/` is removed once that plan is finished and tagged.
 
-**At 0.4.6:** M6's next batch is compliance, the second under M6 in the roadmap. Eleven names and tool upload need the
-user's answer (*Decisions awaiting the user*). agnosai 2.8.7 shipped what four items waited on, so each is now in the 0.4.x
-line: the reviewer preset (2.4.2's hand-off), approvals (F3, which `risk: high` waits for), `hierarchical` (F2) and an
-agent's personality (2.7.0). libro owes a release on 6.7.24 for the patra pin. Fleet routes wait for a fleet.
+**At 0.4.7:** as at 0.4.6, M6's next batch is compliance, the second under M6 in the roadmap. Eleven names, tool upload,
+libro's order index and a default for `AGNOSTIC_MAX_CONNS_PER_PEER` need the user's answer (*Decisions awaiting the user*).
+Four items wait on nothing upstream since 0.4.6: the reviewer preset, approvals (which `risk: high` waits for), `hierarchical`
+and an agent's personality. The suites are owed a run on the Raspberry Pi. Fleet routes wait for a fleet.
 
 **At 0.4.5:** M6's next piece was writing the tools, in the batches under M6 in the roadmap.
 
@@ -980,7 +993,7 @@ The notes below were written for M5 and remain true.
 The earlier note said M5 needs users by id *and* by email and would therefore
 need two tables, a scan, or a patra change. It needs none of them.
 
-`tbl_create` (`lib/patra.cyr:3437`) **auto-indexes column 0 when its type is
+`tbl_create` (`lib/patra.cyr`) **auto-indexes column 0 when its type is
 `COL_INT`**, so deriving the key from the value — `uid = trunc64(sha256(lower(email)))`
 — makes one index serve both lookups, and M5 issues **zero `CREATE INDEX`**
 statements. The same trick keys API keys by `trunc64(sha256(raw_key))` and
@@ -993,8 +1006,8 @@ app-side full compare is an **authentication bypass**, so every hit must be
 re-verified against the full value with `ct_eq_bytes` before it authenticates
 anything.
 
-The limit may still be worth fixing upstream on its own merits, but M5 is not
-the forcing case it was thought to be.
+patra lifted the limit in 1.17.0: a table takes up to seven named indexes beside
+the unnamed one. The crew index has one since 0.4.7, and M5 still needs none.
 
 ⚠ **Agent keys are `[a-z0-9][a-z0-9-]*`** so an identifier can never become a
 path component. Audit point 6 is answered for M4 (no filesystem call in `src/`

@@ -47,16 +47,20 @@
 # part of what an operator reads. A chain that verifies clean with a non-zero
 # drop count has not told you everything.
 #
-# ⚠ **A failed write puts the head back (0.1.15).** `chain_append` moves the head to
-# the new entry before `patrastore_append` runs. Until 0.1.15 a failed write left it
-# there, so the next entry saved named a hash the store never got and the next open
-# reported the store altered. Now the head returns to the failed entry's own
+# ⚠ **An append the store does not hold puts the head back (0.1.15).** `chain_append_a`
+# moves the head to the new entry before `patrastore_append` runs. Until 0.1.15 a failed
+# write left it there, so the next entry saved named a hash the store never got and the
+# next open reported the store altered. Now the head returns to the failed entry's own
 # predecessor — the last entry the store holds — and the next entry links to that.
-# That is exact because no failure `patrastore_append` reports can follow a written row:
-# libro refuses an over-long field before it touches patra, and every error patra's
-# INSERT returns (`_exec_insert`, `tbl_insert`) comes before its page write
-# (`lib/patra.cyr`, read at 1.15.1). A record refused before `chain_append` (a closed
-# store) leaves the head alone. Either way the record is a gap, and counted.
+#
+# ⚠ **An error does not say that the entry is not stored (0.4.7).** patra writes the row,
+# then the file header, then syncs, and since 1.16.2 a failure of the last two is
+# `PATRA_ERR_IO` with the row in place. Until 0.4.7 the head went back over such an entry
+# too, so the next one named the same predecessor, and that fork read as `altered` for good.
+# So the store is asked (`patrastore_has`), and only an entry it does not hold is undone,
+# and counted as a gap. One it holds is on the trail, linked and counted; what failed is the
+# sync, so the answer is still 0: a crash can lose it. A record refused before the append (a
+# closed store) leaves the head alone, and is not counted.
 #
 # An audit failure does **not** fail the operation being audited. That is a
 # deliberate choice and the opposite one is defensible: it means an action can
@@ -120,7 +124,7 @@ var _agnostic_audit_at_open = 0;
 # Until 0.1.15 the open ran libro's `verify_chain`, which stops at the first failure, so a
 # broken trail reported one index and nothing after it: a real alteration later in the file
 # went unreported, and a trail with a harmless break could never say so. Two kinds of break
-# are now told apart, and the whole trail is walked (`_agnostic_audit_judge_locked`):
+# are now told apart, and the whole trail is walked (`_agnostic_audit_walk_locked`):
 #
 #   * **restart** — an entry that hashes correctly, past the first, whose `prev_hash` is
 #     empty: a chain that began again without linking to the trail before it. Every trail a
@@ -158,13 +162,13 @@ var _agnostic_audit_verdict = 0;
 
 # ## The newest entries, kept for reading (0.1.10)
 #
-# `GET /api/v1/audit/entries` shows the trail's newest entries — the Audit view. libro reads
-# only the WHOLE store (`patrastore_load_all`), into the global heap, which has no `free()`:
-# serving a page that way would leak the size of the trail on every request. So the newest
-# `AGNOSTIC_AUDIT_RING` entries are kept here, COPIED into fixed slots allocated once — seeded
-# at open from the same load that verifies the chain, and filled as each entry is persisted,
-# under the audit lock. Older entries stay in the store, and verification covers them; this
-# route does not serve them.
+# `GET /api/v1/audit/entries` shows the trail's newest entries — the Audit view. A page read
+# from the store costs a read of every row before it, under the lock every append waits on
+# (libro's `patrastore_load_page_a`, 2.14.0; the order index that would make it cheap changes
+# the file for good, and agnostic does not ask for one). So the newest `AGNOSTIC_AUDIT_RING`
+# entries are kept here, COPIED into fixed slots allocated once — filled at open by the walk
+# that verifies the chain, and as each entry is persisted, under the audit lock. Older entries
+# stay in the store, and verification covers them; this route does not serve them.
 #
 # A slot holds an entry's position in the chain (`index`, from 0), its severity, and its text
 # fields, each an 8-byte length and then at most its field's bytes. A field longer than its
@@ -207,6 +211,26 @@ var _agnostic_audit_ring_floor = 0;    # the lowest index ever put in the ring
 # own.
 var _agnostic_audit_rl = agnostic_rlock_new();
 
+# ## What the chain holds is this module's (0.4.7)
+#
+# A streaming chain keeps one Str, its head, and until 0.4.7 every append left ~250 bytes on
+# the global heap, which never frees: libro's entry, whose hash that Str was. Now the entry is
+# built in `_agnostic_audit_scratch`, one block of 352 bytes, and `agnostic_audit_record` resets
+# it once the entry is stored and copied; libro copies the new head into storage of its own. The
+# head an open starts from is copied here, because the walk's entries are gone when it ends.
+var AGNOSTIC_AUDIT_SCRATCH_BYTES = 1024;
+var _agnostic_audit_scratch = 0;
+var _agnostic_audit_head: i64[10];     # a Str, then the 64 bytes it names
+
+# What a walk of the trail carries from one entry to the next: whether each goes into the ring
+# too, and the stored hash of the entry before — an 8-byte length and at most 256 bytes, which
+# is what a cell of libro's table holds.
+enum AgnosticAuditWalkOff {
+    AGNOSTIC_AW_FILL = 0;
+    AGNOSTIC_AW_HASH = 8;
+    AGNOSTIC_AW_SIZE = 272;
+}
+
 # Release the audit lock; an unbalanced release is logged and releases nothing.
 fn _agnostic_audit_unlock(): i64 {
     if (agnostic_rlock_exit(_agnostic_audit_rl) == 1) { return 1; }
@@ -233,26 +257,32 @@ fn _agnostic_audit_open_locked(path: Str): i64 {
     if (_agnostic_audit_store != 0) { return 1; }
     var s = patrastore_open(path);
     if (s == 0) { return 0; }
-    # One index per table is patra's limit and libro spends it on `src`, so a
-    # query by source is indexed and anything else is a scan. Nothing here
-    # queries by anything else.
+    # A query by source is indexed and anything else is a scan. `patrastore_has` is the one thing here
+    # that queries by anything else, and it runs only when an append has failed.
     patrastore_create_source_index(s);
     _agnostic_audit_store = s;
     _agnostic_audit_chain = chain_new_streaming();
     _agnostic_audit_dropped = 0;
     _agnostic_audit_appended = 0;
 
-    # The verification pass at open — the "was it altered while I was not
-    # running" question. No longer the ONLY possible pass; see
-    # `agnostic_audit_reverify`.
-    _agnostic_audit_at_open = patrastore_len(s);
-    # ⚠ `_or_err`, not `patrastore_load_all`: the legacy load answers an empty vec for a
-    # query that failed, which reads as an empty, intact trail (0.1.15).
-    var entries = patrastore_load_all_or_err(s);
-    var verdict = _agnostic_audit_judge_locked(entries);
-    if (verdict == AGNOSTIC_AV_UNVERIFIED) { entries = 0; }
-    _agnostic_audit_ring_seed_locked(entries);
-    _agnostic_audit_seed_head_locked(entries);
+    if (_agnostic_audit_scratch == 0) { _agnostic_audit_scratch = arena_allocator(AGNOSTIC_AUDIT_SCRATCH_BYTES); }
+
+    # One pass, at open: it verifies the chain — the "was it altered while I was not running"
+    # question — keeps the newest entries for reading, and finds the head. Not the only
+    # possible pass; see `agnostic_audit_reverify`.
+    _agnostic_audit_ring_start_locked();
+    var w[272];
+    var seen = _agnostic_audit_walk_locked(&w, 1);
+    if (seen >= 0) {
+        _agnostic_audit_at_open = seen;
+        _agnostic_audit_seed_head_locked(&w);
+    } else {
+        # Nothing is kept from a read that failed. The next index is the store's own count
+        # where that can be had, so indexes stay positions.
+        _agnostic_audit_at_open = patrastore_len(s);
+        _agnostic_audit_ring_next = _agnostic_audit_at_open;
+        _agnostic_audit_ring_floor = _agnostic_audit_at_open;
+    }
     # ⚠ Loud, and deliberately not fatal. Refusing to start would hand an attacker a denial
     # of service by corrupting one byte, and would take the evidence offline with it. The
     # verdict is logged, surfaced on `/api/v1/audit`, and the process keeps recording so
@@ -261,37 +291,28 @@ fn _agnostic_audit_open_locked(path: Str): i64 {
     return 1;
 }
 
-# Judge loaded trail `entries` — a vec in chain order, or libro's error object from
-# `patrastore_load_all_or_err` — and record the verdict, the breaks and the first bad index.
-# Answers the verdict. The caller holds the audit lock.
+# Walk the open store once, judging every entry, and record the verdict, the breaks and the
+# first bad index. `fill` 1 puts each entry in the ring too. Answers how many entries there
+# are, or -1 when they could not be read; `w` (`AGNOSTIC_AW_SIZE` bytes) then holds the last
+# one's stored hash. The caller holds the audit lock.
 #
-# Walks every entry, never stopping at a break (see "The verdict says what it found").
-fn _agnostic_audit_judge_locked(entries): i64 {
+# Never stops at a break (see "The verdict says what it found").
+#
+# ⚠ An entry lives only for its visit (`patrastore_each`), so the trail is never in memory as
+# entries: until 0.4.7 the open kept every one, 589 bytes each, for the life of the process.
+# patra's result set is, 2,560 bytes a row, until the walk ends and gives it back.
+fn _agnostic_audit_walk_locked(w, fill): i64 {
     _agnostic_audit_break_kept = 0;
     _agnostic_audit_break_total = 0;
     _agnostic_audit_altered = 0;
     _agnostic_audit_bad_index = 0 - 1;
-    if (entries == 0 || libro_is_error(entries) == 1) {
+    store64(w + AGNOSTIC_AW_FILL, fill);
+    store64(w + AGNOSTIC_AW_HASH, 0);
+    var seen = patrastore_each(_agnostic_audit_store, &_agnostic_audit_visit, w);
+    if (libro_is_error(seen) == 1) {
         _agnostic_audit_intact = 0;
         _agnostic_audit_verdict = AGNOSTIC_AV_UNVERIFIED;
-        return AGNOSTIC_AV_UNVERIFIED;
-    }
-    var n = vec_len(entries);
-    var i = 0;
-    while (i < n) {
-        var e = vec_get(entries, i);
-        var kind = 0;
-        var ph = entry_prev_hash(e);
-        if (entry_verify(e) == 0) {
-            kind = AGNOSTIC_AB_ALTERED;
-        } elif (i == 0) {
-            if (str_len(ph) != 0) { kind = AGNOSTIC_AB_ALTERED; }
-        } elif (constant_time_eq_str(ph, entry_hash(vec_get(entries, i - 1))) == 0) {
-            kind = AGNOSTIC_AB_ALTERED;
-            if (str_len(ph) == 0) { kind = AGNOSTIC_AB_RESTART; }
-        }
-        if (kind != 0) { _agnostic_audit_note_break(i, kind); }
-        i = i + 1;
+        return 0 - 1;
     }
     var v = AGNOSTIC_AV_INTACT;
     if (_agnostic_audit_break_total > 0) { v = AGNOSTIC_AV_RESTARTS; }
@@ -299,7 +320,33 @@ fn _agnostic_audit_judge_locked(entries): i64 {
     _agnostic_audit_verdict = v;
     _agnostic_audit_intact = 0;
     if (v == AGNOSTIC_AV_INTACT) { _agnostic_audit_intact = 1; }
-    return v;
+    return seen;
+}
+
+# Judge entry `e`, the walk's `i`th: libro's callback, which returns 0 to go on.
+fn _agnostic_audit_visit(w, e, i): i64 {
+    var kind = 0;
+    var ph = entry_prev_hash(e);
+    if (entry_verify(e) == 0) {
+        kind = AGNOSTIC_AB_ALTERED;
+    } elif (i == 0) {
+        if (str_len(ph) != 0) { kind = AGNOSTIC_AB_ALTERED; }
+    } elif (_agnostic_audit_follows(w, ph) == 0) {
+        kind = AGNOSTIC_AB_ALTERED;
+        if (str_len(ph) == 0) { kind = AGNOSTIC_AB_RESTART; }
+    }
+    if (kind != 0) { _agnostic_audit_note_break(i, kind); }
+    _agnostic_audit_slot_text(w + AGNOSTIC_AW_HASH, 256, entry_hash(e));
+    if (load64(w + AGNOSTIC_AW_FILL) == 1) { _agnostic_audit_ring_put_locked(e); }
+    return 0;
+}
+
+# Whether link `ph` is the stored hash of the entry before, which `w` holds.
+fn _agnostic_audit_follows(w, ph: Str): i64 {
+    var before[16];
+    store64(&before, w + AGNOSTIC_AW_HASH + 8);
+    store64(&before + 8, load64(w + AGNOSTIC_AW_HASH));
+    return constant_time_eq_str(ph, &before);
 }
 
 # Count break `kind` at entry `index`, keeping it while there is room. The first break of
@@ -398,27 +445,43 @@ fn agnostic_audit_break_kind_name(k): i64 {
     return "altered";
 }
 
-# Link the chain's head to the last entry of `entries` (the store, in chain order), so the
-# first entry this process appends names it as its predecessor. The caller holds the audit lock.
+# Link the chain's head to the last stored entry, whose hash the walk left in `w`, so the first
+# entry this process appends names it as its predecessor. Answers whether it did. The caller
+# holds the audit lock.
 #
 # ⚠ **Until 0.1.13 nothing did, and every restart broke the chain.** A streaming chain keeps
 # its head in libro's prev-hash carry slot, which `chain_new_streaming` leaves empty, so the
 # first append after an open linked to "" — the genesis link — and the NEXT open's
 # `verify_chain` failed there: `intact: false`, from a file nobody touched.
 #
-# The value is the loaded entry's own hash Str. `patrastore_load_all` copies every field out
-# of patra's result set into the global heap (`_ps_copy_cstr`), which never frees, so it
-# outlives the load; the first append replaces it with that entry's hash.
-#
 # Seeded on a broken chain too: new entries continue the file as it is, and the verdict
 # already names where it broke. A read that failed (`unverified`, 0.1.15) leaves the head
 # empty, so the first entry this process writes starts a new chain, and the next open reports
 # a restart break there.
-fn _agnostic_audit_seed_head_locked(entries): i64 {
-    if (entries == 0 || libro_is_error(entries) == 1) { return 0; }
-    var n = vec_len(entries);
-    if (n == 0) { return 0; }
-    chain_set_prev_hash(_agnostic_audit_chain, entry_hash(vec_get(entries, n - 1)));
+#
+# ⚠ **Except from what is no hash (0.4.7).** libro's store refuses an entry that links to
+# anything else since 2.15.0. A damaged hash on the last entry would then stop every append,
+# this start and each one after it, and with them every tool call: the denial of service the
+# open avoids. A new chain starts there instead, a restart break beside the altered entry.
+fn _agnostic_audit_seed_head_locked(w): i64 {
+    var hash = w + AGNOSTIC_AW_HASH + 8;
+    if (_agnostic_audit_is_hash(hash, load64(w + AGNOSTIC_AW_HASH)) == 0) { return 0; }
+    memcpy(&_agnostic_audit_head + 16, hash, 64);
+    store64(&_agnostic_audit_head, &_agnostic_audit_head + 16);
+    store64(&_agnostic_audit_head + 8, 64);
+    chain_set_prev_hash(_agnostic_audit_chain, &_agnostic_audit_head);
+    return 1;
+}
+
+# Whether the `n` bytes at `d` are a hash as libro stores one: 64 lowercase hex digits.
+fn _agnostic_audit_is_hash(d, n): i64 {
+    if (n != 64) { return 0; }
+    var i = 0;
+    while (i < 64) {
+        var c = load8(d + i) & 255;
+        if (c < 48 || c > 102 || (c > 57 && c < 97)) { return 0; }
+        i = i + 1;
+    }
     return 1;
 }
 
@@ -500,10 +563,10 @@ fn agnostic_audit_reverify(): i64 {
 # `agnostic_audit_reverify`'s body. The caller holds the audit lock.
 fn _agnostic_audit_reverify_locked(): i64 {
     if (_agnostic_audit_store == 0) { return 0 - 1; }
-    var v = _agnostic_audit_judge_locked(patrastore_load_all_or_err(_agnostic_audit_store));
+    var w[272];
+    _agnostic_audit_walk_locked(&w, 0);
     _agnostic_audit_log_verdict(1);
-    if (v == AGNOSTIC_AV_INTACT) { return 1; }
-    return 0;
+    return _agnostic_audit_intact;
 }
 
 # How many appends failed — gaps that verification cannot reveal.
@@ -528,16 +591,19 @@ fn agnostic_audit_fit_detail(details: Str): i64 {
     return str_builder_build(sb);
 }
 
-# Record one event. Returns 1 when it was persisted, 0 when it was not.
+# Record one event. Returns 1 when it is on disk, and 0 when it may not be: it was not stored,
+# or it was and the sync failed (see the module header).
 #
-# ⚠ **The return is checked by nobody on purpose, and the counter is why.** An
-# audit failure must not fail the operation being audited, but it must not vanish
-# either — so this logs at ERROR and increments `agnostic_audit_dropped`, which
-# `/ready` and the verify route both surface.
+# ⚠ **An audit failure must not fail the operation being audited, but it must not vanish
+# either.** So the callers in the routes ignore the answer, and this logs at ERROR and counts
+# what was not stored in `agnostic_audit_dropped`, which `GET /api/v1/audit` and the metrics
+# show. The tool journal (`src/engine/crew.cyr`) is the one caller that reads it: a call whose
+# intent answers 0 does not run.
 fn agnostic_audit_record(severity, source: Str, action: Str, details: Str): i64 {
     var det = agnostic_audit_fit_detail(details);
     agnostic_rlock_enter(_agnostic_audit_rl);
     var r = _agnostic_audit_record_locked(severity, source, action, det);
+    if (_agnostic_audit_scratch != 0) { reset_via(_agnostic_audit_scratch); }
     _agnostic_audit_unlock();
     return r;
 }
@@ -548,26 +614,27 @@ fn agnostic_audit_record(severity, source: Str, action: Str, details: Str): i64 
 fn _agnostic_audit_record_locked(severity, source: Str, action: Str, det: Str): i64 {
     if (_agnostic_audit_store == 0) { return 0; }
 
-    var e = chain_append(_agnostic_audit_chain, severity, source, action, det);
+    var e = chain_append_a(_agnostic_audit_scratch, _agnostic_audit_chain, severity, source, action, det);
     if (e == 0) {
         _agnostic_audit_dropped = _agnostic_audit_dropped + 1;
         return 0;
     }
 
     var rc = patrastore_append(_agnostic_audit_store, e);
-    if (rc == PATRA_OK) {
-        _agnostic_audit_appended = _agnostic_audit_appended + 1;
-        _agnostic_audit_ring_put_locked(e);
-    }
-    if (rc != PATRA_OK) {
-        # ⚠ Put the head back on the last stored entry (0.1.15). `chain_append` moved it to
-        # `e`, which the store never got; left there, the next entry would name a hash the
-        # store does not hold, and the next open would report the trail altered. See the
-        # module header for why no failed write can have landed.
-        chain_set_prev_hash(_agnostic_audit_chain, entry_prev_hash(e));
+    if (rc != PATRA_OK && patrastore_has(_agnostic_audit_store, e) != 1) {
+        # ⚠ Put the head back on the last stored entry (0.1.15): the store does not hold `e`,
+        # and an entry that named it would read as an alteration. See the module header. A store
+        # that cannot be asked (-1) is taken not to hold it: an append reads before it writes.
+        chain_rewind(_agnostic_audit_chain, e);
         _agnostic_audit_dropped = _agnostic_audit_dropped + 1;
         agnostic_log_kv_str(SK_ERROR, "audit append failed; the trail has a gap", 40,
           "action", 6, action);
+        return 0;
+    }
+    _agnostic_audit_appended = _agnostic_audit_appended + 1;
+    _agnostic_audit_ring_put_locked(e);
+    if (rc != PATRA_OK) {
+        agnostic_log_kv_str(SK_ERROR, "audit entry stored, not synced", 30, "action", 6, action);
         return 0;
     }
     return 1;
@@ -580,8 +647,8 @@ fn _agnostic_audit_record_locked(severity, source: Str, action: Str, det: Str): 
 # entries vec on success and an error object on failure — **both non-zero
 # pointers**, structurally indistinguishable, so the obvious `if (r != 0)` reads
 # an integrity violation as a successful load. An integrity check whose failure
-# can be mistaken for success is worse than none. Since 0.1.15 the trail is read with
-# `patrastore_load_all_or_err`, checked with `libro_is_error`, and walked here.
+# can be mistaken for success is worse than none. The trail is walked here entry by entry
+# (`_agnostic_audit_walk_locked`), and a walk that failed is an answer of its own.
 fn agnostic_audit_is_intact(): i64 {
     return _agnostic_audit_intact;
 }
@@ -662,32 +729,14 @@ fn _agnostic_audit_ring_put_locked(e): i64 {
     return 1;
 }
 
-# Seed the ring at open with the newest entries of `entries` (the store, in chain order). The
-# caller holds the audit lock. The ring is allocated on the first open and reused after.
-fn _agnostic_audit_ring_seed_locked(entries): i64 {
-    if (_agnostic_audit_ring == 0) {
-        _agnostic_audit_ring = alloc(AGNOSTIC_AUDIT_RING * AGNOSTIC_AS_SIZE);
-        if (_agnostic_audit_ring == 0) { return 0; }
-    }
-    var n = 0;
-    if (entries != 0) { n = vec_len(entries); }
-    # A load that came back short of the count (a failed read reads as empty) holds
-    # nothing: the next index is still the store's count, so indexes stay positions.
-    if (n != _agnostic_audit_at_open) {
-        _agnostic_audit_ring_next = _agnostic_audit_at_open;
-        _agnostic_audit_ring_floor = _agnostic_audit_at_open;
-        return 0;
-    }
-    var start = 0;
-    if (n > AGNOSTIC_AUDIT_RING) { start = n - AGNOSTIC_AUDIT_RING; }
-    _agnostic_audit_ring_next = start;
-    _agnostic_audit_ring_floor = start;
-    var i = start;
-    while (i < n) {
-        _agnostic_audit_ring_put_locked(vec_get(entries, i));
-        i = i + 1;
-    }
-    return 1;
+# Empty the ring for an open's walk to fill: every entry goes in, and the newest
+# `AGNOSTIC_AUDIT_RING` are what is left. The caller holds the audit lock. Allocated on the
+# first open and reused after.
+fn _agnostic_audit_ring_start_locked(): i64 {
+    if (_agnostic_audit_ring == 0) { _agnostic_audit_ring = alloc(AGNOSTIC_AUDIT_RING * AGNOSTIC_AS_SIZE); }
+    _agnostic_audit_ring_next = 0;
+    _agnostic_audit_ring_floor = 0;
+    return 0;
 }
 
 # The lowest index `agnostic_audit_entries_a` can answer: entries below it are in the store,

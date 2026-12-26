@@ -18,6 +18,15 @@ fn _t_fresh() {
     return agnostic_audit_open(str_from(_T_AUDIT));
 }
 
+# A record made before any trail was opened: the server's order is the other way round, and a suite
+# that mounts no trail is not.
+fn test_a_record_with_no_trail() {
+    test_group("audit/no-trail");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("lost"), str_from("d=1")), 0,
+      "it is not recorded");
+    assert_eq(agnostic_audit_reverify(), 0 - 1, "and there is nothing to verify");
+}
+
 fn test_opens_and_records() {
     test_group("audit/record");
 
@@ -271,6 +280,57 @@ fn test_a_failed_write_keeps_the_chain_linked() {
     patrastore_close(st);
 }
 
+# patra's own fault seam: while `on` is 1, every fdatasync of the trail's file answers EIO.
+fn _t_syncs_fail(on) {
+    _pt_sync_fail_fd = _db_fd(load64(_agnostic_audit_store));
+    _pt_sync_fail_skip = 0;
+    _pt_sync_fail_on = on;
+    return 0;
+}
+
+# The same for reads, pages included.
+fn _t_reads_fail(on) {
+    _pt_read_fail_fd = _db_fd(load64(_agnostic_audit_store));
+    _pt_read_fail_skip = 0;
+    _pt_read_fail_pages = on;
+    _pt_read_fail_on = on;
+    return 0;
+}
+
+# A sync that fails after the row is written: the append answers an error and the entry is in the
+# store. Until 0.4.7 the head went back over it, so the next entry named the same predecessor and
+# the trail read `altered` for good.
+fn test_a_failed_sync_keeps_the_chain_linked() {
+    test_group("audit/failed-sync");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+    _t_syncs_fail(1);
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2")), 0,
+      "an entry not known to be on disk answers 0");
+    _t_syncs_fail(0);
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")), 1,
+      "the next one is recorded");
+    assert_eq(agnostic_audit_count(), 3, "all three are in the store");
+    assert_eq(agnostic_audit_dropped(), 0, "so nothing was dropped");
+    assert_eq(agnostic_audit_appended(), 3, "and three were appended");
+    assert_eq(agnostic_audit_next_index(), 3, "the kept copy numbers them as the store does");
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_INTACT, "the trail is intact across the failed sync");
+    assert_eq(agnostic_audit_break_count(), 0, "with no break");
+
+    # The first entry of a trail has no predecessor to go back to, and read as a restart.
+    assert_eq(_t_fresh(), 1, "a fresh store again");
+    _t_syncs_fail(1);
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2"));
+    _t_syncs_fail(0);
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3"));
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_at_open(), 3, "three entries, the first two of them stored by a sync that failed");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_INTACT, "and the trail is intact");
+}
+
 # ⭐ 0.1.15: a restart break is told from an alteration, and the walk goes past the first break.
 # A trail a release before 0.1.13 wrote begins a new chain after each restart: the entry after
 # it hashes correctly and names no predecessor. Written here as that release did, through libro
@@ -316,28 +376,350 @@ fn test_restart_breaks_are_not_alterations() {
 }
 
 # ⭐ 0.1.15: a read that failed is `unverified`, not intact. libro's legacy load answered an
-# empty vec for a failed query, which verified clean; the trail is read with `_or_err` now.
-# No suite can make patra's SELECT fail on an open store, so the verdict is driven with the
-# error object that load returns.
+# empty vec for a failed query, which verified clean. Driven since 0.4.7 by a read that fails:
+# patra's seam makes every read of the trail's file answer EIO while it is on.
 fn test_a_failed_read_is_unverified() {
     test_group("audit/unverified");
 
     assert_eq(_t_fresh(), 1, "fresh store");
-    agnostic_rlock_enter(_agnostic_audit_rl);
-    var v = _agnostic_audit_judge_locked(error_new(LIBRO_ERR_STORE, "patrastore: query failed"));
-    var intact = agnostic_audit_is_intact();
-    var bad = agnostic_audit_bad_index();
-    var v0 = _agnostic_audit_judge_locked(0);
-    _agnostic_audit_unlock();
-    assert_eq(v, AGNOSTIC_AV_UNVERIFIED, "⭐ an error from the load is unverified");
-    assert_eq(intact, 0, "and not intact");
-    assert_eq(bad, 0 - 1, "with no bad index: nothing was checked");
-    assert_eq(v0, AGNOSTIC_AV_UNVERIFIED, "so is no answer at all");
-    assert_eq(_agnostic_audit_seed_head_locked(error_new(LIBRO_ERR_STORE, "x")), 0, "an error seeds no head");
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2"));
+    _t_reads_fail(1);
+    var again = agnostic_audit_reverify();
+    _t_reads_fail(0);
+    assert_eq(again, 0, "a re-verify that cannot read the store is not intact");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_UNVERIFIED, "⭐ its verdict is unverified");
+    assert_eq(agnostic_audit_is_intact(), 0, "and not intact");
+    assert_eq(agnostic_audit_bad_index(), 0 - 1, "with no bad index: nothing was checked");
+    assert_eq(agnostic_audit_break_count(), 0, "and no break");
     assert_eq(str_eq_cstr(str_from(agnostic_audit_verdict_name(AGNOSTIC_AV_UNVERIFIED)), "unverified"), 1,
       "its wire name");
     assert_eq(agnostic_audit_reverify(), 1, "a re-verify of the readable store is intact again");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")), 1,
+      "and it records");
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_INTACT, "on the same chain");
+}
+
+# An open one of whose reads fails, or every read from one on. Wherever that is, the open refuses,
+# reads the whole trail, or says it did not: never `altered`, for a file nobody touched. The point is
+# moved one read at a time until an open meets no failure.
+fn test_an_open_that_cannot_read_never_says_altered() {
+    test_group("audit/open-read-fails");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2"));
+    var fd = _db_fd(load64(_agnostic_audit_store));
+    var refused = 0;
+    var unread = 0;
+    var counted = 0;
+    var wrong = 0;
+    var k = 0;
+    var hits = 1;
+    var once = 1;
+    while (hits != 0 && k < 1000) {
+        agnostic_audit_close();
+        _pt_read_fail_fd = fd;
+        _pt_read_fail_pages = 1;
+        _pt_read_fail_skip = k;
+        _pt_read_fail_once = once;
+        _pt_read_fail_hits = 0;
+        _pt_read_fail_on = 1;
+        var ok = agnostic_audit_open(str_from(_T_AUDIT));
+        _pt_read_fail_on = 0;
+        hits = _pt_read_fail_hits;
+        var v = agnostic_audit_verdict();
+        if (ok == 0) { refused = refused + 1; }
+        elif (v == AGNOSTIC_AV_UNVERIFIED) {
+            unread = unread + 1;
+            # Nothing is held for reading, and the next index is the store's count where one can be had.
+            if (agnostic_audit_at_open() == 2) { counted = counted + 1; }
+            if (agnostic_audit_next_index() != agnostic_audit_at_open()) { wrong = wrong + 1; }
+            if (agnostic_audit_oldest_held() != agnostic_audit_at_open()) { wrong = wrong + 1; }
+            if (agnostic_audit_break_count() != 0) { wrong = wrong + 1; }
+        } elif (v != AGNOSTIC_AV_INTACT || agnostic_audit_at_open() != 2) { wrong = wrong + 1; }
+        k = k + 1;
+        if (hits == 0 && once == 1) { once = 0; hits = 1; k = 0; }
+    }
+    _pt_read_fail_pages = 0;
+    assert_eq(wrong, 0, "⭐ no failed read is taken for an alteration, or for entries read");
+    assert_eq(refused > 0, 1, "some opens were refused");
+    assert_eq(unread > 0, 1, "some opened a trail they could not read");
+    assert_eq(counted > 0, 1, "some of those could still count it");
+    assert_eq(hits, 0, "and the last one met no failure");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_INTACT, "so its trail is intact");
+
+    # A trail opened unread starts a new chain, which the next open reports as a restart.
     agnostic_audit_close();
+    _pt_read_fail_pages = 1;
+    _pt_read_fail_skip = k - 2;
+    _pt_read_fail_hits = 0;
+    _pt_read_fail_on = 1;
+    assert_eq(agnostic_audit_open(str_from(_T_AUDIT)), 1, "the trail opens");
+    _pt_read_fail_on = 0;
+    _pt_read_fail_pages = 0;
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_UNVERIFIED, "with its last read failing");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")), 1,
+      "it records");
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_RESTARTS, "and the trail has a restart, not an alteration");
+    assert_eq(agnostic_audit_bad_index(), 2, "at the entry that open wrote");
+}
+
+# ⭐ Every page write of three appends failed in turn, then every sync from each one on. Whichever
+# it is, the trail links, and what it holds is what was not counted as dropped. Until 0.4.7 a
+# failed sync broke it. ⚠ A failed write of the file header does as a sync does, and patra's seam
+# does not reach it.
+fn test_no_single_failure_breaks_the_trail() {
+    test_group("audit/failure-sweep");
+
+    var kind = 0;
+    while (kind < 2) {
+        var k = 0;
+        var hits = 1;
+        var broke = 0;
+        var miscounted = 0;
+        var dropped = 0;
+        var unsynced = 0;
+        while (hits != 0 && k < 1000) {
+            _t_fresh();
+            agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+            var fd = _db_fd(load64(_agnostic_audit_store));
+            if (kind == 0) {
+                _pt_write_fail_fd = fd;
+                _pt_write_fail_skip = k;
+                _pt_write_fail_once = 1;
+                _pt_write_fail_hits = 0;
+                _pt_write_fail_on = 1;
+            } else {
+                _pt_sync_fail_fd = fd;
+                _pt_sync_fail_skip = k;
+                _pt_sync_fail_on = 1;
+            }
+            var kept = 0;
+            var i = 0;
+            while (i < 3) {
+                kept = kept + agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("next"), str_from("k=2"));
+                i = i + 1;
+            }
+            if (kind == 0) { hits = _pt_write_fail_hits; }
+            elif (_pt_sync_fail_skip > 0) { hits = 0; }
+            _pt_write_fail_on = 0;
+            _pt_sync_fail_on = 0;
+            agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("last"), str_from("k=5"));
+            var held = agnostic_audit_count();
+            if (held != 5 - agnostic_audit_dropped()) { miscounted = miscounted + 1; }
+            if (agnostic_audit_next_index() != held) { miscounted = miscounted + 1; }
+            dropped = dropped + agnostic_audit_dropped();
+            if (3 - kept > agnostic_audit_dropped()) { unsynced = unsynced + 1; }
+            _t_reopen();
+            if (agnostic_audit_verdict() != AGNOSTIC_AV_INTACT) { broke = broke + 1; }
+            k = k + 1;
+        }
+        assert_eq(broke, 0, "⭐ no failure breaks the trail");
+        assert_eq(miscounted, 0, "and none is miscounted");
+        if (kind == 0) { assert_eq(dropped > 0, 1, "some writes left an entry that is not stored"); }
+        else { assert_eq(unsynced > 0, 1, "some syncs left an entry stored and not synced"); }
+        assert_eq(hits, 0, "until none failed");
+        kind = kind + 1;
+    }
+    _pt_write_fail_once = 0;
+}
+
+# When the store cannot be read either, nothing says whether it holds the entry. An append reads
+# before it writes, so it does not, and the head goes back.
+fn test_a_store_that_cannot_be_asked() {
+    test_group("audit/cannot-ask");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+    _t_reads_fail(1);
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2")), 0,
+      "an append that cannot read the store fails");
+    _t_reads_fail(0);
+    assert_eq(agnostic_audit_dropped(), 1, "and is counted");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")), 1,
+      "the next one is recorded");
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_at_open(), 2, "two entries");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_INTACT, "that link");
+}
+
+# ⭐ The last entry's stored hash is damaged, and the trail goes on recording. libro's store refuses
+# an entry that links to what is no hash since 2.15.0, so a head taken from this one stopped every
+# append and every tool call, at this start and each one after it.
+fn test_a_damaged_last_hash_does_not_stop_the_trail() {
+    test_group("audit/damaged-head");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1"));
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2"));
+    var a = arena_allocator(4096);
+    var hash = agnostic_audit_read_get(_t_entry(agnostic_audit_entries_a(a, 1000000, 1), 0), AGNOSTIC_AR_HASH);
+    agnostic_audit_close();
+    # The byte after its first 60, so the last eight are no longer hex. Nothing else in the file
+    # holds this hash: no entry follows.
+    store8(str_data(hash) + 60, 0);
+    assert_eq(_t_flip_after(str_data(hash)), 1, "the last entry's hash is edited on disk");
+
+    assert_eq(_t_reopen(), 1, "the trail opens");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_ALTERED, "and is altered");
+    assert_eq(agnostic_audit_break_count(), 1, "at one entry");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")), 1,
+      "⭐ it goes on recording");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("four"), str_from("k=4")), 1,
+      "entry after entry");
+    assert_eq(agnostic_audit_dropped(), 0, "with nothing dropped");
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_at_open(), 4, "four entries");
+    assert_eq(agnostic_audit_break_count(), 2, "and two breaks");
+    assert_eq(agnostic_audit_break_kind(0), AGNOSTIC_AB_ALTERED, "the damaged entry");
+    assert_eq(agnostic_audit_break_index(1), 2, "and the one after it");
+    assert_eq(agnostic_audit_break_kind(1), AGNOSTIC_AB_RESTART, "where a new chain starts");
+}
+
+# An alteration that leaves the last entry's hash a hash does not start a new chain: the next
+# entry names it, and the trail has the one break it had.
+fn test_an_altered_last_entry_is_still_linked_to() {
+    test_group("audit/altered-head");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=alpha"));
+    agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=bravo"));
+    agnostic_audit_close();
+    assert_eq(_t_flip_after("k=brav"), 1, "the last entry is edited on disk");
+    assert_eq(_t_reopen(), 1, "the trail opens");
+    assert_eq(agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")), 1,
+      "and records");
+    assert_eq(_t_reopen(), 1, "reopened");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_ALTERED, "it is altered");
+    assert_eq(agnostic_audit_break_count(), 1, "at one entry");
+    assert_eq(agnostic_audit_break_index(0), 1, "the edited one");
+}
+
+# A trail whose front was cut off: its first entry hashes correctly and names a predecessor nobody
+# holds. The whole of it is one alteration, at entry 0.
+fn test_a_trail_with_its_front_cut_off_is_altered() {
+    test_group("audit/front-cut");
+
+    agnostic_audit_close();
+    sys_unlink(_T_AUDIT);
+    patra_init();
+    var st = patrastore_open(str_from(_T_AUDIT));
+    var c = chain_new_streaming();
+    chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("cut"), str_from("k=1"));
+    patrastore_append(st, chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("two"), str_from("k=2")));
+    patrastore_append(st, chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")));
+    patrastore_close(st);
+    assert_eq(_t_reopen(), 1, "the trail opens");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_ALTERED, "⭐ and is altered");
+    assert_eq(agnostic_audit_break_count(), 1, "once");
+    assert_eq(agnostic_audit_bad_index(), 0, "at the first entry it still has");
+}
+
+# A trail with an entry taken out of its middle: every entry left hashes correctly, and the one after
+# the gap names the hash of the one that is gone.
+fn test_a_trail_with_a_middle_entry_gone_is_altered() {
+    test_group("audit/middle-cut");
+
+    agnostic_audit_close();
+    sys_unlink(_T_AUDIT);
+    patra_init();
+    var st = patrastore_open(str_from(_T_AUDIT));
+    var c = chain_new_streaming();
+    patrastore_append(st, chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("one"), str_from("k=1")));
+    chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("gone"), str_from("k=2"));
+    patrastore_append(st, chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("three"), str_from("k=3")));
+    patrastore_append(st, chain_append(c, SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("four"), str_from("k=4")));
+    patrastore_close(st);
+    assert_eq(_t_reopen(), 1, "the trail opens");
+    assert_eq(agnostic_audit_verdict(), AGNOSTIC_AV_ALTERED, "⭐ and is altered");
+    assert_eq(agnostic_audit_break_count(), 1, "once");
+    assert_eq(agnostic_audit_break_index(0), 1, "at the entry after the gap");
+    assert_eq(agnostic_audit_break_kind(0), AGNOSTIC_AB_ALTERED, "as an alteration, not a restart");
+}
+
+# A walk of an empty trail leaves no hash behind, whatever the memory held: a head taken from it
+# would give the trail's first entry a predecessor.
+fn test_an_empty_trail_has_no_head() {
+    test_group("audit/empty");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    var w[272];
+    memset(&w, 97, AGNOSTIC_AW_SIZE);
+    store64(&w + AGNOSTIC_AW_HASH, 64);
+    assert_eq(_agnostic_audit_walk_locked(&w, 0), 0, "nothing in it");
+    assert_eq(load64(&w + AGNOSTIC_AW_HASH), 0, "and no hash of a last entry");
+    assert_eq(_agnostic_audit_seed_head_locked(&w), 0, "so no head");
+}
+
+# What is a hash, as libro writes one.
+fn test_what_a_hash_is() {
+    test_group("audit/is-hash");
+
+    var h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert_eq(_agnostic_audit_is_hash(h, 64), 1, "64 lowercase hex digits");
+    assert_eq(_agnostic_audit_is_hash(h, 63), 0, "not 63");
+    assert_eq(_agnostic_audit_is_hash(h, 0), 0, "nor none");
+    var b[72];
+    var bad = "/:@AF`gXG";
+    var i = 0;
+    var passed = 0;
+    while (i < strlen(bad)) {
+        memcpy(&b, h, 64);
+        store8(&b + 63, load8(bad + i));
+        passed = passed + _agnostic_audit_is_hash(&b, 64);
+        store8(&b + 63, load8(h + 63));
+        store8(&b, load8(bad + i));
+        passed = passed + _agnostic_audit_is_hash(&b, 64);
+        i = i + 1;
+    }
+    assert_eq(passed, 0, "nor with any other character at either end");
+}
+
+# ⭐ An open and a re-verify keep none of the trail: until 0.4.7 every entry was copied to the
+# global heap, 589 bytes each, for the life of the process. Nor does an append keep its entry.
+fn test_the_trail_keeps_no_memory() {
+    test_group("audit/memory");
+
+    assert_eq(_t_fresh(), 1, "fresh store");
+    var i = 0;
+    while (i < 40) {
+        agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("tick"), str_from("k=1"));
+        i = i + 1;
+    }
+    assert_eq(_t_reopen(), 1, "reopened");
+    agnostic_audit_reverify();
+    var before = alloc_used();
+    i = 0;
+    while (i < 20) {
+        agnostic_audit_reverify();
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - before, 0, "⭐ twenty walks of forty entries keep nothing");
+    var act = str_from("tick");
+    var det = str_from("k=1");
+    before = alloc_used();
+    i = 0;
+    while (i < 40) {
+        agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, act, det);
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - before, 0, "⭐ nor do forty appends");
+    assert_eq(_t_reopen(), 1, "reopened");
+    var small = alloc_used();
+    assert_eq(_t_reopen(), 1, "and again");
+    var once = alloc_used() - small;
+    i = 0;
+    while (i < 80) {
+        agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, act, det);
+        i = i + 1;
+    }
+    small = alloc_used();
+    assert_eq(_t_reopen(), 1, "with twice the entries");
+    assert_eq(alloc_used() - small, once, "⭐ an open keeps as much as it did with half of them");
+    assert_eq(agnostic_audit_at_open(), 160, "of a hundred and sixty");
 }
 
 fn test_gaps_are_counted_because_verification_cannot_see_them() {
@@ -409,6 +791,8 @@ fn test_the_newest_entries_are_kept_for_reading() {
     assert_eq(agnostic_audit_next_index(), 3, "and the next entry is index 3");
     agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from("crew.submit"), str_from("crew_id=two"));
     assert_eq(_t_index(agnostic_audit_entries_a(a, 1000000, 1), 0), 3, "which it is");
+    assert_eq(agnostic_audit_reverify(), 1, "a re-verify reads the trail again");
+    assert_eq(agnostic_audit_next_index(), 4, "and keeps no entry twice");
 }
 
 # Past the ring's size the oldest entries are no longer served — they stay in the store.
@@ -542,14 +926,26 @@ fn test_reads_from_a_worker_thread() {
 fn main() {
     alloc_init();
     thread_local_init();
+    test_a_record_with_no_trail();
     test_opens_and_records();
     test_details_are_cut_visibly_not_silently();
     test_survives_a_reopen();
     test_appends_link_across_a_reopen();
     test_tampering_is_detected();
     test_a_failed_write_keeps_the_chain_linked();
+    test_a_failed_sync_keeps_the_chain_linked();
     test_restart_breaks_are_not_alterations();
+    test_no_single_failure_breaks_the_trail();
+    test_a_store_that_cannot_be_asked();
+    test_a_damaged_last_hash_does_not_stop_the_trail();
+    test_an_altered_last_entry_is_still_linked_to();
+    test_a_trail_with_its_front_cut_off_is_altered();
+    test_a_trail_with_a_middle_entry_gone_is_altered();
+    test_an_empty_trail_has_no_head();
+    test_what_a_hash_is();
     test_a_failed_read_is_unverified();
+    test_an_open_that_cannot_read_never_says_altered();
+    test_the_trail_keeps_no_memory();
     test_gaps_are_counted_because_verification_cannot_see_them();
     test_the_newest_entries_are_kept_for_reading();
     test_the_ring_is_bounded();

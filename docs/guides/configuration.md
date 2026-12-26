@@ -14,12 +14,17 @@ of truth.
 | `AGNOSTIC_BACKLOG` | `128` | The listen backlog. |
 | `AGNOSTIC_MAX_BODY_BYTES` | `1048576` | The largest request. Each worker keeps a buffer this size. |
 | `AGNOSTIC_REQUEST_MS` | `15000` | How long a connection has from accept to a complete request. Past it the server answers 408 and closes. |
-| `AGNOSTIC_IDLE_MS` | `30000` | The limit on one socket read. |
+| `AGNOSTIC_IDLE_MS` | `30000` | How long a client may send nothing of its request, or take nothing of its answer. Over `AGNOSTIC_REQUEST_MS`, as it is by default, it bounds only the answer. |
+| `AGNOSTIC_MAX_CONNS_PER_PEER` | `0` | How many connections one address may hold at once. One more is answered 503 before it is read, so no log or metric counts it. 0 is no limit. See below. |
 | `AGNOSTIC_REQUEST_ARENA_BYTES` | `65536` | A worker's request arena, and each chunk it grows by. Raised at start-up to `AGNOSTIC_MAX_BODY_BYTES` plus 4 KiB, so at the defaults it is about 1 MiB per worker. A worker keeps what its largest request took. |
 
-`AGNOSTIC_REQUEST_MS` also sets how long a client that sends nothing can hold a worker, so lower is
-safer. A slow link needs at least `AGNOSTIC_MAX_BODY_BYTES` divided by this budget: the defaults ask
-for about 70 KB/s.
+A client that sends nothing holds a worker for `AGNOSTIC_REQUEST_MS` or `AGNOSTIC_IDLE_MS`, whichever is
+sooner, so lower is safer. A slow link needs at least `AGNOSTIC_MAX_BODY_BYTES` divided by the first: the
+defaults ask for about 70 KB/s.
+
+`AGNOSTIC_MAX_CONNS_PER_PEER` keeps one client from holding every worker. Set it below `AGNOSTIC_WORKERS`
+when clients reach agnostic directly. Leave it at 0 behind a reverse proxy, where every client has the
+proxy's address, and leave room for clients that share an address behind a NAT.
 
 ## Identity
 
@@ -50,9 +55,9 @@ for about 70 KB/s.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGNOSTIC_LLM_URL` | none | The gateway. Unset, crews run with placeholder output, and each response says so in `engine_mode`. A URL holding `user:pass@` is refused. |
-| `AGNOSTIC_LLM_API_KEY` | none | The gateway's key. Read, never logged. |
-| `AGNOSTIC_LLM_TIMEOUT_SECS` | agnosai's 600 s | The ceiling on one inference call, 1 to 86400. |
+| `AGNOSTIC_LLM_URL` | none | The gateway: hoosh 3.0.1 or newer. Unset, crews run with placeholder output, and each response says so in `engine_mode`. A URL holding `user:pass@` is refused. |
+| `AGNOSTIC_LLM_API_KEY` | none | The gateway's bearer token. hoosh asks for one unless it is told not to, or serves only its own machine. Read, never logged. |
+| `AGNOSTIC_LLM_TIMEOUT_SECS` | agnosai's 660 s | The ceiling on one inference call, 1 to 86400. |
 | `AGNOSAI_MODEL_FAST`, `AGNOSAI_MODEL_CAPABLE`, `AGNOSAI_MODEL_PREMIUM` | the gateway's catalog | The model for an agent that names none, by tier. Sent as written. A crew whose agents name no model reads the gateway's catalog, and fails by name when there is neither a catalog nor one of these. |
 | `AGNOSAI_SANDBOX_READ_PATHS`, `AGNOSAI_SANDBOX_WRITE_PATHS` | none | Colon-separated trees a confined tool may read or write, besides the system's own and `/tmp`. Read at start. |
 | `AGNOSTIC_CREW_TIMEOUT_SECS` | `3600` | The ceiling on a crew's wall clock, up to 86400. |
@@ -67,6 +72,7 @@ for about 70 KB/s.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | A base URL for OTLP span export. Unset, nothing is exported. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | none | A complete traces URL, used as it is. It wins over the base URL. |
 | `OTEL_SERVICE_NAME` | `agnostic` | The service name on exported spans. |
+| `AGNOSTIC_OTEL_INBOUND` | `honour` | What a caller's `traceparent` does. `honour`: the request joins the caller's trace, and one marked not sampled exports no span, its crews' included. `record`: it joins, and its spans are exported all the same. `restart`: it gets a trace of its own, and its span links to the caller's. Anything else refuses to start. |
 
 ## What crews may test
 
@@ -114,4 +120,5 @@ working setup. Two things follow.
   for that window. agnostic then reads `X-Forwarded-For` from the right, skipping listed addresses, so a
   client cannot pick its own limit by sending that header. `Forwarded` and `X-Real-IP` are not read.
 - A proxy that buffers requests also protects the worker pool: one connection holds one worker while
-  it is read, and 16 idle sockets stall the server for `AGNOSTIC_REQUEST_MS`.
+  it is read, and 16 idle sockets stall the server for `AGNOSTIC_REQUEST_MS`. `AGNOSTIC_MAX_CONNS_PER_PEER`
+  is for a server with no proxy: here it would hold all your clients to one client's share.

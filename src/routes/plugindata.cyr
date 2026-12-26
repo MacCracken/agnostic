@@ -120,6 +120,13 @@ fn agnostic_route_plugindata_get_a(a, id: Str, key: Str, ctx): i64 {
     return agnostic_response_bytes_a(a, HTTP_OK, "application/json", doc, str_data(str_builder_build_a(a, hb)));
 }
 
+# The 500 a write earns when the store answered it with an error. It may be stored all the same
+# (`src/engine/store.cyr`), so this does not say that nothing changed, as it did until 0.4.7.
+fn _agnostic_pdata_failed_a(a): i64 {
+    return agnostic_response_error_a(a, HTTP_INTERNAL,
+      str_from_a(a, "the change may not be stored; read the document again"));
+}
+
 # `PUT /api/v1/plugins/{id}/data/{key}` — create or replace one document.
 fn agnostic_route_plugindata_put_a(a, id: Str, key: Str, body: Str, ctx): i64 {
     var resp: i64[1];
@@ -152,10 +159,7 @@ fn agnostic_route_plugindata_put_a(a, id: Str, key: Str, body: Str, ctx): i64 {
         return agnostic_response_error_a(a, AGNOSTIC_HTTP_INSUFFICIENT_STORAGE,
           str_from_a(a, "this plugin keeps at most 256 documents per tenant; delete one first"));
     }
-    if (rc != AGNOSTIC_PDATA_CREATED && rc != AGNOSTIC_PDATA_REPLACED) {
-        return agnostic_response_error_a(a, HTTP_INTERNAL,
-          str_from_a(a, "could not store the document; nothing changed"));
-    }
+    if (rc != AGNOSTIC_PDATA_CREATED && rc != AGNOSTIC_PDATA_REPLACED) { return _agnostic_pdata_failed_a(a); }
 
     agnostic_audit_record(SEV_INFO, AGNOSTIC_AUDIT_SRC, str_from_a(a, "plugin.data.put"),
       _agnostic_pdata_detail_a(a, id, scope, key));
@@ -188,6 +192,7 @@ fn agnostic_route_plugindata_delete_a(a, id: Str, key: Str, ctx): i64 {
     if (dr == 0) {
         return agnostic_response_error_a(a, HTTP_NOT_FOUND, str_from_a(a, "no such document"));
     }
+    if (dr < 0) { return _agnostic_pdata_failed_a(a); }
     # WARNING, like a definition's delete: it is the entry an operator looks for.
     agnostic_audit_record(SEV_WARNING, AGNOSTIC_AUDIT_SRC, str_from_a(a, "plugin.data.delete"),
       _agnostic_pdata_detail_a(a, id, scope, key));

@@ -151,10 +151,47 @@ expect 200 "GET /api/v1/audit" "$BASE/api/v1/audit"
 grep -q '"intact"' "$WORK/body" || fail "the audit chain is not intact: $(head -c 200 "$WORK/body")"
 stop
 
+# Clients that send nothing (audit S2). One connection holds one worker while it is read, so an address
+# is held to AGNOSTIC_MAX_CONNS_PER_PEER of them, and silence to AGNOSTIC_IDLE_MS, well before the 15 s
+# a whole request may take (0.4.7). 127.0.0.2 is another client here, and must not notice the first.
+AGNOSTIC_WORKERS=2 AGNOSTIC_MAX_CONNS_PER_PEER=1 AGNOSTIC_IDLE_MS=2000 start idle store
+wait_up
+python3 - "$PORT" <<'PY' || fail "a client that sends nothing holds more than its share"
+import socket, sys, time
+
+def connect(source):
+    return socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=30, source_address=(source, 0))
+
+began = time.monotonic()
+silent = connect("127.0.0.1")
+refused = connect("127.0.0.1").recv(200)
+if not refused.startswith(b"HTTP/1.1 503 "):
+    sys.exit("a second connection from its address was answered %r" % refused)
+other = connect("127.0.0.2")
+other.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+answer = other.recv(200)
+if not answer.startswith(b"HTTP/1.1 200 "):
+    sys.exit("another address was answered %r" % answer)
+cut = silent.recv(200)
+took = time.monotonic() - began
+if not cut.startswith(b"HTTP/1.1 408 ") or not 1.5 < took < 12:
+    sys.exit("the silent connection was answered %r after %.1f s" % (cut, took))
+PY
+echo "  ok: an address past its connections is a 503, another is served, and silence is a 408"
+stop
+
 # ⭐ A live crew. Nothing else here runs one: with no gateway the engine takes its placeholder path,
 # and checks nothing (ADR 0033).
 GATEWAY_PORT=$((PORT + 1))
 python3 "$(dirname "$0")/fake-gateway.py" "$GATEWAY_PORT" & GATEWAY=$!
+# ⚠ Before a crew asks it anything: Python can take longer to start than agnostic does, and a crew
+# sent in between fails on a refused connection (0.4.7).
+i=0
+until curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$GATEWAY_PORT/v1/models/catalog"; do
+  [ "$i" -lt 300 ] || fail "the gateway did not answer within 30 s"
+  sleep 0.1
+  i=$((i + 1))
+done
 AGNOSTIC_TARGET_HOSTS=127.0.0.1 AGNOSTIC_LLM_URL="http://127.0.0.1:$GATEWAY_PORT" start live live
 wait_up
 
@@ -351,6 +388,8 @@ refused "a target host with a port" AGNOSTIC_TARGET_HOSTS=staging.example.com:80
 refused "a wildcard target host" 'AGNOSTIC_TARGET_HOSTS=*.example.com'
 refused "a GPU tools switch that is neither word" AGNOSTIC_GPU_TOOLS=yes
 refused "a tenant limit that is not a number" AGNOSTIC_TENANT_MAX_CREWS=many
+refused "a number of connections past the range" AGNOSTIC_MAX_CONNS_PER_PEER=65536
+refused "a word for a caller's trace that is none of the three" AGNOSTIC_OTEL_INBOUND=ignore
 
 SCRAPE=scrape-0123456789abcdef0123456789abcdef
 

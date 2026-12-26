@@ -58,7 +58,9 @@ enum AgnosticConfigOff {
     AGNOSTIC_CFG_GPU_TOOLS = 224;   # 1 to run vendor tools at mount, 0 not, -1 refused (0.4.1)
     AGNOSTIC_CFG_MAX_VERSIONS = 232; # versions kept per definition, 1 to 1000, -1 refused (0.4.2)
     AGNOSTIC_CFG_MAX_CREWS = 240;   # crews the engine runs at once, 1 to 1000, -1 refused (0.4.6)
-    AGNOSTIC_CFG_SIZE      = 248;
+    AGNOSTIC_CFG_PEER_CONNS = 248;  # connections one address may hold at once, 0 for no limit, -1 refused (0.4.7)
+    AGNOSTIC_CFG_OTEL_INBOUND = 256; # what a caller's traceparent does, an AGNOSAI_INBOUND_*, -1 refused (0.4.7)
+    AGNOSTIC_CFG_SIZE      = 264;
 }
 
 # The service name agnostic's spans are exported under when `OTEL_SERVICE_NAME` is unset or
@@ -79,8 +81,9 @@ var AGNOSTIC_DEFAULT_MAX_BODY = 1048576;
 var AGNOSTIC_DEFAULT_IDLE_MS  = 30000;
 
 # How long a connection has from accept to a complete request. Each connection holds a pool
-# worker while it is read, so this is how long a client that sends nothing can hold one. It is
-# the only bound on that: sandhi's read waits on this deadline, not on `AGNOSTIC_IDLE_MS`.
+# worker while it is read, so this is how long a client that sends nothing can hold one, unless
+# `AGNOSTIC_IDLE_MS` is less: sandhi's read waits for the sooner of the two since 1.14.0, and until
+# then for this one alone.
 var AGNOSTIC_DEFAULT_REQUEST_MS = 15000;
 var AGNOSTIC_DEFAULT_BACKLOG  = 128;
 
@@ -475,6 +478,9 @@ fn agnostic_config_parse_max_crews(v: Str): i64 {
     return n;
 }
 
+# `AGNOSTIC_MAX_CONNS_PER_PEER` as a number: 1 to 65535, 0 for no limit, or -1.
+fn agnostic_config_parse_peer_conns(v: Str): i64 { return agnostic_config_parse_bounded(v, 65535); }
+
 # The shortest `AGNOSTIC_JWT_SECRET`. This module is included on its own by `tests/config.tcyr`, so
 # it cannot read `AGNOSTIC_JWT_SECRET_MIN`; `tests/authn.tcyr` holds the two equal.
 var AGNOSTIC_CONFIG_JWT_SECRET_MIN = 32;
@@ -583,6 +589,12 @@ fn agnostic_config_from_env(): i64 {
       _agnostic_config_int_env("AGNOSTIC_REQUEST_MS", AGNOSTIC_DEFAULT_REQUEST_MS, 3600000));
     store64(c + AGNOSTIC_CFG_BACKLOG,
       _agnostic_config_int_env("AGNOSTIC_BACKLOG", AGNOSTIC_DEFAULT_BACKLOG, 65535));
+    # No limit unless set: behind a proxy or a NAT every client is one address, and only the operator
+    # knows whether there is one.
+    var peer_conns = 0;
+    var raw_pc = getenv("AGNOSTIC_MAX_CONNS_PER_PEER");
+    if (raw_pc != 0) { peer_conns = agnostic_config_parse_peer_conns(str_from(raw_pc)); }
+    store64(c + AGNOSTIC_CFG_PEER_CONNS, peer_conns);
 
     var level = SK_INFO;
     var raw_level = getenv("AGNOSTIC_LOG_LEVEL");
@@ -764,8 +776,16 @@ fn agnostic_config_from_env(): i64 {
     store64(c + AGNOSTIC_CFG_OTLP, otlp);
     store64(c + AGNOSTIC_CFG_OTLP_AS_IS, as_is);
 
+    # What a caller's `traceparent` is worth (0.4.7, ADR 0018), in agnosai's words for it.
+    var inbound = AGNOSAI_INBOUND_HONOUR;
+    var raw_ib = getenv("AGNOSTIC_OTEL_INBOUND");
+    if (raw_ib != 0) {
+        if (strlen(raw_ib) > 0) { inbound = agnosai_telemetry_inbound_parse(raw_ib); }
+    }
+    store64(c + AGNOSTIC_CFG_OTEL_INBOUND, inbound);
+
     # The ceiling on one inference call to the LLM gateway, in seconds (0.1.14). Unset keeps
-    # agnosai's defaults (600 s for the whole exchange). ⚠ 0 is refused, not read as "no
+    # agnosai's default (660 s for the whole exchange). ⚠ 0 is refused, not read as "no
     # timeout": a call with no ceiling is what a hung gateway turns into a stuck task.
     var llm_secs = 0;
     var raw_llm = getenv("AGNOSTIC_LLM_TIMEOUT_SECS");
@@ -890,13 +910,16 @@ fn agnostic_config_arena_bytes(c): i64 { if (c == 0) { return 0; } return load64
 # Largest request body accepted, in bytes.
 fn agnostic_config_max_body(c): i64 { if (c == 0) { return 0; } return load64(c + AGNOSTIC_CFG_MAX_BODY); }
 
-# Idle timeout in milliseconds before a kept connection is dropped.
+# How long a client may send nothing of its request, or take nothing of its answer, in ms.
 fn agnostic_config_idle_ms(c): i64 { if (c == 0) { return 0; } return load64(c + AGNOSTIC_CFG_IDLE_MS); }
 # How long a connection has from accept to a complete request, in ms.
 fn agnostic_config_request_ms(c): i64 { if (c == 0) { return 0; } return load64(c + AGNOSTIC_CFG_REQUEST_MS); }
 
 # Listen backlog depth.
 fn agnostic_config_backlog(c): i64 { if (c == 0) { return 0; } return load64(c + AGNOSTIC_CFG_BACKLOG); }
+
+# The most connections one address may hold at once, or 0 for no limit.
+fn agnostic_config_peer_conns(c): i64 { if (c == 0) { return 0; } return load64(c + AGNOSTIC_CFG_PEER_CONNS); }
 
 # The sakshi level constant to log at.
 fn agnostic_config_log_level(c): i64 { if (c == 0) { return 0; } return load64(c + AGNOSTIC_CFG_LOG_LEVEL); }
@@ -960,6 +983,12 @@ fn agnostic_config_llm_timeout_secs(c): i64 {
     return v;
 }
 
+# What the server does with a request's `traceparent`, an `AGNOSAI_INBOUND_*`.
+fn agnostic_config_otel_inbound(c): i64 {
+    if (c == 0) { return AGNOSAI_INBOUND_HONOUR; }
+    return load64(c + AGNOSTIC_CFG_OTEL_INBOUND);
+}
+
 # The service name spans are exported under: `OTEL_SERVICE_NAME`, else `agnostic`. Never 0.
 fn agnostic_config_otel_service(c): i64 {
     if (c == 0) { return str_from(AGNOSTIC_DEFAULT_OTEL_SERVICE); }
@@ -982,9 +1011,11 @@ fn agnostic_config_invalid(c): i64 {
     if (load64(c + AGNOSTIC_CFG_MAX_BODY) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_IDLE_MS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_BACKLOG) < 0) { return 1; }
+    if (load64(c + AGNOSTIC_CFG_PEER_CONNS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_LOG_LEVEL) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_CREW_SECS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_OTLP) < 0) { return 1; }
+    if (load64(c + AGNOSTIC_CFG_OTEL_INBOUND) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_LLM_SECS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_REQUEST_MS) < 0) { return 1; }
     if (load64(c + AGNOSTIC_CFG_AUTH_MODE) < 0) { return 1; }

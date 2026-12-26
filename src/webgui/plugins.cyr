@@ -532,8 +532,8 @@ fn agnostic_plugin_enabled(p): i64 {
 }
 
 # Switch a plugin on (`on` = 1) or off (0), persisting the choice. Returns
-# AGNOSTIC_PLUGIN_SET_CHANGED, _UNCHANGED when it already was, or _FAILED when the
-# setting could not be written — in which case nothing changed in memory either.
+# AGNOSTIC_PLUGIN_SET_CHANGED, _UNCHANGED when it already was, or _FAILED when the store
+# answered with an error — in which case the switch is whatever the store now holds (0.4.7).
 #
 # ⚠ Records nothing in the audit trail. The caller does that, AFTER this returns:
 # the audit lock is never taken while the store lock is held (`store.cyr`).
@@ -553,7 +553,11 @@ fn _agnostic_plugin_set_enabled_locked(p, on): i64 {
     if (atomic_load(p + AGNOSTIC_PLUGIN_ENABLED) == want) { return AGNOSTIC_PLUGIN_SET_UNCHANGED; }
     var value = AGNOSTIC_PLUGIN_OFF;
     if (want == 1) { value = AGNOSTIC_PLUGIN_ON; }
-    if (_agnostic_settings_put_locked(load64(p + AGNOSTIC_PLUGIN_SKEY), value) == 0) {
+    var skey = load64(p + AGNOSTIC_PLUGIN_SKEY);
+    if (_agnostic_settings_put_locked(skey, value) == 0) {
+        # ⚠ The row may have changed (`src/engine/store.cyr`). Left as it was, the switch would move
+        # at the next start, and switching it back would answer UNCHANGED and write nothing.
+        if (_agnostic_settings_is_locked(skey, value) == 1) { atomic_store(p + AGNOSTIC_PLUGIN_ENABLED, want); }
         return AGNOSTIC_PLUGIN_SET_FAILED;
     }
     atomic_store(p + AGNOSTIC_PLUGIN_ENABLED, want);

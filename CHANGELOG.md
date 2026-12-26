@@ -4,6 +4,157 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.7] — 2026-12-24
+
+**agnosai 2.9.1 and libro 2.15.0, and what waited on them.** Crews that end by the thousand in a second are no longer lost.
+An audit append that failed after its entry was stored no longer breaks the trail, the newest crews are read from an index
+and not picked out of every crew a tenant ever ran, a start no longer holds the whole trail in memory, and an operator can
+hold one address to a number of connections. A write the store could not confirm is a 500, where it could be a 404 or a 409.
+CI's Test step could not fail, and its Benchmarks step ran none; both work now. With agnosai comes majra 2.13.1, whose lists
+are no longer freed twice on this cyrius: agnostic calls none of the functions that did it, and neither does agnosai, so no
+released agnostic was affected.
+
+⚠ **Before upgrading.**
+- **The gateway must be hoosh 3.0.1 or newer** (agnosai 2.9.0). A crew whose agents name no model reads the gateway's
+  `/v1/models/catalog`, and on a gateway without one it now fails and says so. Through 0.4.6 agnosai fell back to `/v1/models`.
+  hoosh 3 asks for a token unless it is told not to, or serves only its own machine: it goes in `AGNOSTIC_LLM_API_KEY`.
+- **The first start changes the database for good.** It adds the index below, which took 0.1 s at 10,000 crews. 0.4.6 reads and
+  writes a database that has it, and 0.4.5 and older cannot open one, so keep a copy if you may go back that far.
+
+⚠ **Behaviour changes, from the move to agnosai 2.9.1.**
+- **An empty answer from a model that ran out of tokens, or was stopped by a content filter, fails its task.** It completed with
+  an empty `output`. An empty answer a model meant to give still completes.
+- **A gateway's error text holds its code:** `hoosh returned HTTP 429 (rate_limit_exceeded, …): …`, where it was
+  `hoosh returned HTTP 429: …`.
+- **A failed call is tried again only when its code says that can help.** A 504 and agnostic's own timeout are not.
+- **An answer may be up to 2 MiB, and a call waits 660 s,** not 600, unless `AGNOSTIC_LLM_TIMEOUT_SECS` says otherwise.
+- **An answer from the gateway's cache costs no money.** Its tokens still count.
+- **On an OpenAI route, an agent of `complexity: high` with tools gets `gpt-6-astra`** when it names no model, where it got
+  `gpt-5.6-sol`. `AGNOSAI_MODEL_PREMIUM` holds it to another.
+
+### Added
+
+- **`AGNOSTIC_MAX_CONNS_PER_PEER`,** 0 to 65535, default 0, no limit. A connection holds a worker while it is read, so 16 that
+  sent nothing held a server of 16 workers (audit S2). An address past its number is answered 503 before it takes a worker.
+  Leave it at 0 behind a proxy, where every client is one address (`docs/guides/configuration.md`).
+- **`AGNOSTIC_OTEL_INBOUND`,** `honour`, `record` or `restart`, default `honour`: what a caller's `traceparent` does. One marked
+  not sampled switches off the spans of the caller's own requests and crews; `record` exports them all the same, and `restart`
+  gives the request a trace of its own that links to the caller's (ADR 0018).
+
+### Fixed
+
+- **Crews that ended faster than the collector reads them were lost.** They answered `unknown`, and `interrupted` after a
+  restart, though they had completed. The collector is up to 350 ms from one look at the engine to the next, and longer when
+  a model has answered, as each answer is a synced write: one crew's 200 took it 1.9 to 2.1 s here. The engine gives up its
+  oldest crews at 1,000 ended. Of 5,400 crews at 3,400 to 4,000 a second 0.4.6 lost 1,502 to 2,105 in each of three runs, and
+  of CI's load test, 2,000 crews at over 2,700 a second, about 100 in two runs of five. A submit reads the crews that have
+  ended itself now, when 500 may be waiting (ADR 0022). Four runs of 5,400 crews lose none, at up to 4,723 a second. It shows
+  in a submit's time only when more than 500 crews run at once, where `AGNOSTIC_MAX_CONCURRENT_CREWS` is 10 unless set:
+  beside 980, 1.2 ms where it was 0.7. The roadmap's item on a burst past 1,024 crews in flight is gone with it: 3,000 at
+  once all complete.
+- **An audit append whose sync failed left the trail reading `altered` for good.** Since patra 1.16.2 an INSERT whose header
+  write or sync fails answers an error with the row in place, and agnostic took the entry for missing: it put the chain's head
+  back, and the next entry named the same predecessor. The store is asked now. An entry it holds is counted, shown and linked
+  to, and logged "audit entry stored, not synced"; it still answers as not recorded, so a tool call it was written ahead of does
+  not run. In 0.2.1 to 0.4.6 (`docs/development/issues/archived/2026-12-21-libro-failed-sync-forks-the-audit-trail.md`).
+- **A definition whose write was not synced was served in its old form, and its client told 404.** The same change in patra: a
+  replace or a delete that answers an error may have changed the row. `PUT` and `DELETE` on
+  `/api/v1/agents/definitions/{key}` answered 404, which the Library page reads as deleted, and the copy in memory was served
+  until the next start, when what the file held appeared. That copy is dropped now, the next read is the file's, and the
+  answer is a 500 that says to read it again. In 0.2.1 to 0.4.6, as are the next ones, but for users, keys and tenants,
+  whose routes came in 0.3.0.
+- **Other writes that failed the same way said something untrue.**
+  - Revoking an API key answered 404, "API key not found", while the key may still work. Deleting a plugin's document answered 404.
+  - Creating a user or a tenant looked it up again, found the row it had just written, and answered 409, already taken.
+  - Creating an API key said only that it could not, while the key may be stored: listed, counted among the 32 a user can
+    hold, and with nobody holding its value. The 500 says to revoke it if it is listed.
+  - A plugin's switch kept its old place until the next start, and switching it back wrote nothing. It takes the place the
+    store holds.
+  - The listing never got the tokens and cost of a crew's tasks that finished after its cancel.
+  - A crew that a restart interrupted was left out of the audit trail for good, though it answers `interrupted`.
+  - Three messages said that nothing had changed, or that the rest of a package had not gone in. Others, in answers and in
+    the log, said that a change was not stored, where it may be.
+- **A trail whose last entry's hash was damaged would have refused every append on libro 2.15.0,** and with them every tool
+  call, as its store takes no entry that links to what is no hash. An open that finds one starts a new chain there, which
+  shows as a `restart` break after the `altered` one.
+- **CI's Test step passed whatever the suites said.** It piped `cyrius test` into `tee` without `pipefail`, so the step took
+  `tee`'s 0. The suites were run by hand at each release, and pass.
+- **CI's and the release's Benchmarks steps ran no benchmark.** They looked for `benches/*.bcyr` too, and this repo has none, so
+  `ls` failed and every release so far attached "no benchmarks yet" as its `bench-results.txt`. Both run `cyrius bench` now.
+  The format, lint and log-length gates looked in the same folder, and read `tests/agnostic.bcyr` now.
+- **`cyrius bench` wrote its 10,000 crews one sync at a time** and not in a batch, because it asked for the store's handle
+  without the lock. With `/tmp` in memory that shows as nothing. On this machine's disk, busy with other work, the run was
+  stopped at its 300 s limit, and takes 129 s now.
+- **CI and the release piped cyrius's installer into a shell,** where a failed download is an empty script that exits 0. It is
+  downloaded first, with up to five more tries, and then run.
+- **Load-test step 9 and the boot probe sent crews before their gateway was listening,** and those crews failed. On 0.4.6 that
+  was 141 of 900 in one run. Both wait for it, and a failed crew's error is printed. It may be what failed once on the
+  Raspberry Pi at 0.4.6 (roadmap, Performance).
+- **Load-test step 8 could fail on a server that keeps nothing,** where the kernel hands out huge pages unasked, as Arch's does:
+  one server read 45 to 2,149 B a crew over four runs, against a limit of 2,048. Its server gets small pages now, and reads 223
+  to 1,429 B over nine. One that gives no crew back reads 42,951.
+- **`AGNOSTIC_LLM_TIMEOUT_SECS` above 300 was cut short by a 300 s limit on one read.** The gateway sends nothing until it has
+  the whole answer, so a read may take all of it now.
+
+### Changed
+
+- **agnosai 2.8.7 → 2.9.1 and libro 2.11.3 → 2.15.0.** With agnosai come majra 2.13.0 → 2.13.1, bote 3.8.15 → 3.9.0, kavach
+  3.14.9 → 3.14.10, ai-hwaccel 2.5.6 → 2.5.7 and tyche 1.2.2 → 1.2.3. bhava and cyrius did not move. ai-hwaccel 2.5.7 leaves
+  a sleeping GPU asleep when it looks for hardware. agnosai and kavach repair a sandboxed tool that waited out its deadline
+  where it should have said that it was refused. agnostic starts none, and calls nothing of bote's or kavach's.
+- **Every commit pin in `cyrius.lock` names the bytes `lib/` holds again.** libro 2.15.0 declares the patra 1.17.3 and the
+  sigil 3.14.9 that cyrius 6.7.24 folds. agnosai 2.9.1 and kavach 3.14.10 declare sigil 3.14.10, so `[deps.libro]` comes
+  first now, which changes no byte of `lib/` (`docs/architecture/002`).
+- **`AGNOSTIC_IDLE_MS` shortens the wait for a request** when it is less than `AGNOSTIC_REQUEST_MS`, and bounds a client that
+  takes nothing of its answer. Both came with sandhi 1.14.0, in 0.4.6, and the guide said otherwise.
+- **The eight QA tools say that they read nothing from outside and change nothing,** so agnosai 2.9's mark on a task that has
+  read outside text does not come from them.
+- **The roadmap loses the 14 items that these releases and cyrius 6.7.24's closed,** and M8's PDF form waits on nothing: bayan has
+  had what it lacked since 1.11.2.
+
+### Performance
+
+- **The newest page of crews at 10,000: `crews_list_10k` 19.2 → 0.47 ms** (best of 8 alternating runs each). patra 1.17 can walk
+  an index in order, so the page reads what it shows. A page nine tenths of the way back costs what it did. The very last one,
+  a filter on a status no crew has, and a tenant with 2,000 old crews among 10,000 newer ones cost up to half as much again:
+  7.9 → 11.9, 8.7 → 12.5 and 10.9 → 13.9 ms.
+- **An audited request keeps nothing on the global heap,** where libro's entry was about 250 B. A start keeps 0.7 MB of the
+  trail, where it kept 12.6 MB at 20,000 entries and 59.6 MB at 100,000. While it reads, it still holds about 2.5 KB an entry,
+  given back before the server listens.
+- **A request's span:** `server_span_record` 14.2 → 8.0 µs, from agnosai's side (best of 8 alternating runs each).
+- **An answer that needs more than the request arena,** growing by 16 B each time: 64 of them keep 2.1 MB, where they kept 67 MB
+  on cyrius 6.7.18. It came with cyrius 6.7.19, in 0.4.6.
+- **The binaries:** x86_64 2,696,784 → 2,723,664 B, aarch64 7,149,104 → 7,216,936 B, both with `CYRIUS_DCE=1`.
+- **No row is slower,** as far as a machine with other work on it shows: at the best of twelve runs of each version a few rows
+  read 10% to 16% slower than 0.4.6, and run 40 to 50 times each, every one of those is within 2%. The rows recorded in
+  `BENCHMARKS.md` are one run beside that other work, and read up to 2.8 times 0.4.6's.
+
+### Verified
+
+- 43 suites, 4,792 assertions, 0 failed (`CYRIUS_DCE=1 cyrius test` at 6.7.24), where 0.4.6 had 4,526, and 121 JavaScript tests.
+  A run can read one fewer, because `crews_route` asserts once per poll. `cyrius coverage --exec` reads 98%, 696 of 708
+  functions.
+- 85 mutants of the rules this release adds or moves, each failed by a suite. Five got past the first run and have an assertion
+  now: a create that answers 409 for its own row, a submit that reads crews still running, and three in what a submit's read
+  leaves behind (a second read's answers in place of the first's, new answers written before the ones owed, and an arena never
+  given back).
+- The store's failures are patra's own switch for a sync that fails, turned on for each sync of a definition's or a switch's
+  write in turn. After every one, what the server serves is what it serves once restarted.
+- The boot probe passes its 100 checks on x86_64, there in Ubuntu 26.04 too, and with the aarch64 binary under qemu. Twelve
+  suites built for aarch64 pass under qemu as well: `audit`, `trace`, `config`, `server_span`, `crewstore`, `crews_route`,
+  `ledger`, `definition_library`, `webgui`, `plugindata`, `identity` and `loginroute`.
+- Both Benchmarks steps give their 43 rows in Ubuntu 26.04, and fail on a benchmark that does not build.
+- The load test passes at 2,000 crews, its nine steps. Step 9 sends 1,200 crews that call a tool, past the 1,024 the ledger
+  keeps, where it stopped at 900.
+- A trail and a database went from 0.4.6 to this release and back, and read whole each time.
+
+**What this does not show.** Nothing ran on the Raspberry Pi: the aarch64 binary is cross-built, and its suites are owed there.
+No real gateway and no real model were called.
+
+**Known, and not repaired.** A change that the store keeps though its sync failed is answered with a 500 and is not on the
+audit trail: a role, a revoked key, a tenant, a definition, a plugin's switch or document. It is so for all 18 changes that the
+identity, definition and plugin routes record, and was in 0.4.6. The roadmap has it, under *Audit chain*.
+
 ## [0.4.6] — 2026-12-22
 
 **Cyrius 6.7.24 and agnosai 2.8.7, and M6's first batch: eight tools that compute from what a call gives them.** A crew's

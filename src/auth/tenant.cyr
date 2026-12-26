@@ -109,7 +109,8 @@ fn agnostic_tenant_tid(key: Str): i64 {
     return tid;
 }
 
-# Create a tenant. Returns its `tid`, or 0.
+# Create a tenant. Returns its `tid`, 0 when it was refused, or -1 when the store answered the write
+# with an error, and the tenant may be there (0.4.7).
 fn agnostic_tenant_create_a(a, key: Str, name: Str): i64 {
     agnostic_store_lock();
     var r = _agnostic_tenant_create_locked_a(a, key, name);
@@ -140,7 +141,7 @@ fn _agnostic_tenant_create_locked_a(a, key: Str, name: Str): i64 {
     patra_bind_int(st, 3, clock_epoch_secs());
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return 0; }
+    if (rc != PATRA_OK) { return 0 - 1; }
     return tid;
 }
 

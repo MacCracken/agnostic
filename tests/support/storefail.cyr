@@ -1,0 +1,16 @@
+# tests/support/storefail — a store whose syncs fail (0.4.7).
+#
+# patra writes a statement's rows and its file header before it syncs, so a statement whose sync
+# fails answers an error with its rows changed (`src/engine/store.cyr`). patra has a switch for that
+# in its own code, and this points it at the store the suites share. A suite includes this file after
+# `src/app.cyr`.
+
+# While `on` is 1, every sync of the shared store's file answers EIO once `skip` more have passed.
+fn _tf_syncs_fail(on, skip) {
+    agnostic_store_lock();
+    _pt_sync_fail_fd = _db_fd(agnostic_store_db());
+    agnostic_store_unlock();
+    _pt_sync_fail_skip = skip;
+    _pt_sync_fail_on = on;
+    return 0;
+}

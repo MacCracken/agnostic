@@ -84,10 +84,10 @@ Send one of these on every `/api/v1` request:
   again, once. Login allows 5 quick attempts per address, failed or not, and then one
   every 12 seconds; beyond that it answers **429** "too many attempts; retry later" with no
   `Retry-After`. Wait instead of retrying.
-- `Authorization: ApiKey …` (64 hex characters), if you have one. It takes the role of the user who
-  minted it and lasts until it is revoked, so it suits a script. To mint one you need a token from
-  login, since a key cannot mint a key. Send `POST /api/v1/auth/api-keys` with `{"label":"ci"}`: the `api_key` in the 201 is
-  the only time it is shown, so hand it to the user and do not print it again.
+- `Authorization: ApiKey …` (64 hex characters), if you have one. It takes the role of the user who minted it and lasts
+  until it is revoked, so it suits a script. To mint one you need a token from login, since a key cannot mint a key. Send
+  `POST /api/v1/auth/api-keys` with `{"label":"ci"}`: the `api_key` in the 201 is the only time it is shown, so hand it to
+  the user and do not print it again. After a **500** list the keys, and revoke yours if it is there: nobody has its value.
 
 `GET /api/v1/auth/me` says who a credential is: its `id`, `email`, `role`, `tenant` and `scope`.
 
@@ -446,9 +446,9 @@ an `ETag` header. A crew names one with `{"definition": "<key>"}` in `agents` (s
 naming them, send `team` in place of `agents`: section 4. Writing one (`POST /api/v1/agents/definitions`
 answers 201, or 409 when the key exists; `PUT /api/v1/agents/definitions/{key}` answers 200, or 404
 when it is absent, and the body's `key` must match the path; `DELETE /api/v1/agents/definitions/{key}`
-answers 200) changes what every user sees. Do it only when asked (guardrail 8). To change one you
-read, send its `etag` back as `If-Match` on the `PUT` or `DELETE`: **412** with `code` `revision`
-means someone changed it since — read it again rather than overwrite their change.
+answers 200) changes what every user sees. Do it only when asked (guardrail 8). To change one you read, send
+its `etag` back as `If-Match` on the `PUT` or `DELETE`: **412** with `code` `revision` means someone changed it
+since — read it again rather than overwrite their change. After a **500** read it too: the change may have landed.
 
 ## 11. Limits
 

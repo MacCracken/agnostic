@@ -32,7 +32,8 @@ detail, never the fact.
 - **Negative** — past the budget the peer and route are gone. A second caller inside a flood is only a
   number.
 - **Neutral** — each of the 16 keeps libro's ~250 B on the global heap, as every audited request does
-  (roadmap, *Memory*). The budget bounds that too, at about 6 MB a day under constant attack.
+  (roadmap, *Memory*). The budget bounds that too, at about 6 MB a day under constant attack. *Since 0.4.7 an
+  entry keeps nothing there.*
 
 ## Alternatives considered
 

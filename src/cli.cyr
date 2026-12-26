@@ -208,7 +208,7 @@ fn _agnostic_cli_reset_password_open(email: Str, input, out, err): i64 {
         return AGNOSTIC_EXIT_FAILURE;
     }
     if (agnostic_users_set_password_a(a, uid, password) != AGNOSTIC_USER_OK) {
-        _agnostic_cli_put(err, "agnostic: could not set the password\n");
+        _agnostic_cli_put(err, "agnostic: the password may not be stored; run this again\n");
         return AGNOSTIC_EXIT_FAILURE;
     }
     var sb = str_builder_new_a(a);

@@ -409,10 +409,12 @@ fn _agnostic_bench_row_a(a, n): i64 {
 }
 
 # `count` finished crews in scope `_`, written in BATCH mode: seeding at the 11.5 ms a row
-# costs for real would spend minutes before the first measurement.
+# costs for real would spend minutes before the first measurement. Until 0.4.7 it did, wherever
+# `/tmp` is a disk: the handle was asked for without the lock, so the mode was set on nothing.
 fn _agnostic_bench_store_crews(count, doc: Str): i64 {
-    var db = agnostic_store_db();
-    patra_set_sync_mode(db, PATRA_SYNC_BATCH);
+    agnostic_store_lock();
+    patra_set_sync_mode(agnostic_store_db(), PATRA_SYNC_BATCH);
+    agnostic_store_unlock();
     var a = arena_allocator(1048576);
     var i = 0;
     while (i < count) {
@@ -420,7 +422,9 @@ fn _agnostic_bench_store_crews(count, doc: Str): i64 {
         reset_via(a);
         i = i + 1;
     }
-    patra_set_sync_mode(db, PATRA_SYNC_FULL);
+    agnostic_store_lock();
+    patra_set_sync_mode(agnostic_store_db(), PATRA_SYNC_FULL);
+    agnostic_store_unlock();
     return count;
 }
 
@@ -546,8 +550,6 @@ fn _agnostic_bench_authn(): i64 {
     return n;
 }
 
-# 0.2.3 — the audit's P3: a start reads and verifies the whole trail. 589 B and about 16 µs
-# per entry, for the life of the process.
 # What an administrator's listing costs at 1,000 users, under the store lock, and one user by id
 # (0.3.0). Rows go in directly: an Argon2 each would make this a benchmark of that.
 fn _agnostic_bench_identity(): i64 {
@@ -604,6 +606,7 @@ fn _agnostic_bench_identity(): i64 {
     return n;
 }
 
+# 0.2.3 — the audit's P3: a start reads and verifies the whole trail, 10,000 entries here.
 fn _agnostic_bench_audit_open(): i64 {
     var path = _tt_tmp_path("bench-audit-open");
     var p = str_from(path);

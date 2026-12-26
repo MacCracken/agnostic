@@ -57,11 +57,11 @@ What a newcomer must not miss, wherever they start:
 
 This has bitten repeatedly and is the single most important operational fact here.
 
-**The pin is `6.7.18`.** A `cyrius build`, `cyrius deps` or `cyrius lib sync` run
+**The pin is `6.7.24`.** A `cyrius build`, `cyrius deps` or `cyrius lib sync` run
 under a toolchain other than the pin rewrites `lib/` and `cyrius.lock` with content
 CI — which installs the pin — cannot reproduce. CI has a fatal drift gate precisely
 for this. Read `cyrius --version` before provisioning: it must print
-`manifest-pin: 6.7.18` with **no** `drift` on the line.
+`manifest-pin: 6.7.24` with **no** `drift` on the line.
 
 ⚠ **Your editor may be building too.** The cyrius language server runs a build on save,
 and a build re-provisions `lib/` and rewrites the lock (below). During 0.1.7 it did so
@@ -161,9 +161,11 @@ built from one safe **by construction** rather than by validation — which is t
 cheap version of M4's "path-traversal validation on every externally-derived
 path" bullet. Do not widen the character set.
 
-⚠ **`patra` constraints to design around, not discover:** one index per table,
+⚠ **`patra` constraints to design around, not discover:** one unnamed index per table (a
+`CREATE INDEX name ON` adds up to seven beside it since 1.17.0, and makes the file unreadable to an older patra),
 per-write fsync by default, and single-writer. The roadmap's M8 note on report storage
-records all three, and they apply to M4's tables just as much.
+records all three, and they apply to M4's tables just as much. And a write that answers an error may be in
+the file all the same: `src/engine/store.cyr` says what follows from that.
 
 ### Carried forward, still open
 
@@ -282,9 +284,10 @@ then, against a real requirement. Out of scope for v1.0.
   now means `modules = ["dist/X.cyr"]` — and the root's tag wins — or `cyrius deps` warns by name.
   So it is an override pin, which this repo does not carry.
 - **Root deps resolve first, then their own deps breadth-first in MANIFEST ORDER, and the
-  first declaration of a name wins.** That is why `[deps.libro]` sits after
-  `[deps.agnosai]`: whenever the two declare different sigils, agnosai's (the fold's) must be the
-  one the lock records. At 0.1.11 both declare 3.13.7.
+  first declaration of a name wins.** So whichever of `[deps.libro]` and `[deps.agnosai]` declares the
+  sigil the toolchain folds comes first, or the lock names a sigil `lib/` does not hold: libro's since
+  0.4.7, agnosai's before ([002](../architecture/002-the-dependency-pins.md)). After changing the order, delete
+  `cyrius.lock` and run `cyrius deps`: over an existing lock it adds the new commit and keeps the old one.
 - **A file in the binary is an `[embed]` entry, and a new one has three places to be** (ADR 0039):
   the table in `cyrius.cyml`, its arm in `src/webgui/assets.cyr` or `src/engine/presets.cyr`, and that
   file's count. `scripts/check-embedded.py` refuses a file left out of any of them. `[embed]` hashes
@@ -363,16 +366,15 @@ then, against a real requirement. Out of scope for v1.0.
   mis-attributes the line. **Do not chase a `src/` warning by line number**; find it by column and
   construct. Worth filing upstream — and never patch the cyrius tree from a consumer repo.
 - **Two AgnosAI behaviours bite only the async path.** A cyclic DAG submitted through `submit_crew`
-  leaves the crew reporting `pending` **forever** — the error return is discarded on the submit
-  thread and the registry keeps the PENDING entry `_agnosai_orch_register` seeded — and
-  `_agnosai_orch_evict_locked` drops **every** finished crew once the registry holds 1000, so a
-  completed crew can 404. Both are worked around in `src/engine/`, not upstream; read those module
-  headers before changing either.
+  is found out when it runs, so the 202 is already sent and the crew ends `failed` (it stayed
+  `pending` for good until agnosai 2.4.0), and `_agnosai_orch_evict_locked` drops the crews that
+  finished longest ago once the registry holds 1000, so a completed crew can 404. Both are worked
+  around in `src/engine/`, not upstream; read those module headers before changing either.
 - **A Cyrius line continuation KEEPS the newline.** `"abc\<newline>def"` is 7
   bytes, not 6 — verified with a probe. And `cyrius fmt` indents the next line, which
-  puts spaces inside the string. There is no C-style adjacent-literal concatenation to
-  split with either, so a JSON fixture too long for a line carries `#skip-lint`. A
-  document too long for that is a file, and `[embed]` takes it.
+  puts spaces inside the string. Join literals with a `+` instead, which cyrius does at
+  compile time since 6.7.19. The JSON fixtures written before that carry `#skip-lint`. A
+  document too long for a line is a file, and `[embed]` takes it.
 - **`src/app.cyr` holds the include order; add new modules there.** Every suite
   reaching the router includes it. Putting the order in `main.cyr` meant a new
   route module broke all of them with "undefined function" — three times before
@@ -409,17 +411,10 @@ already filed from this port.
 
 ## 6. Cross-repo state
 
-| Repo | Version | How it arrives |
-|---|---|---|
-| `agnosai` | **2.2.3** | direct, `git` + `tag` + `modules` — **no `path`**; pins everything below |
-| `libro` | **2.11.3** | direct since 0.1.7 (`modules`, after agnosai) — the audit chain |
-| `bote` / `majra` | **3.8.11** / **2.13.0** | transitive via agnosai 2.2.3 |
-| `kavach` / `tyche` | **3.14.2** / **1.2.2** | transitive via agnosai 2.2.3 |
-| `ai-hwaccel` | **2.5.6** | transitive via agnosai 2.2.3 |
-| `sigil` | **3.13.15** | folded into the 6.7.18 stdlib; agnosai and libro declare the same version |
-| `patra` | **1.16.6** | folded into the 6.7.18 stdlib; libro declares the same version |
+`agnosai` and `libro` are declared here. `bote`, `majra`, `kavach`, `ai-hwaccel`, `tyche` and `bhava` arrive through
+agnosai, and `sigil` and `patra` are the toolchain's. The versions are in [`state.md`](state.md), *Dependencies*.
 
-✅ **All nine carry a commit pin in `cyrius.lock`**, and every tag was confirmed on
+✅ **Every one carries a commit pin in `cyrius.lock`**, and every tag was confirmed on
 the GitHub remote (API, not `gh`) before its pin moved. The agnosai 2.0.6 episode
 this section used to describe — a tag pushed as a commit only, resolved from a
 locally seeded cache — is closed. The check that caught it still applies to every
@@ -428,7 +423,7 @@ bump: a pushed *commit* is not a pushed *tag*.
 ⚠ **To move a dep agnosai owns, release agnosai** — as 2.1.2 did for bote and majra, 2.1.3
 for bote 3.3.16 (which brought libro 2.10.6), and 2.1.4 for kavach 3.13.2 and ai-hwaccel 2.4.1.
 2.1.5 and 2.1.6 moved none (their locks are 2.1.4's byte for byte), and 2.1.8, 2.2.0 and 2.2.1 moved
-them to their releases on the 6.6.20, 6.7.9 and 6.7.18 lines. Siblings can have newer tags on later
+them to their releases on the 6.6.20, 6.7.9 and 6.7.18 lines, as 2.8.7 did on 6.7.24's. Siblings can have newer tags on later
 toolchains, so take a sibling's release on the pin's line, not its latest tag.
 A root block "ahead of" agnosai works only if it lists `modules` (§5), and it then has
 to be kept in step by hand; the four that existed through 0.1.6 never took effect.
@@ -441,12 +436,10 @@ mode (`--local`, `CYRIUS_LOCAL`), and a default build builds the tag. See
 
 ### ✅ No `[deps.patra]` hold at this pin
 
-6.7.18 folds patra 1.16.6 and sigil 3.13.15, and the deps declare exactly those: libro 2.11.3 declares
-both, and agnosai 2.2.3 and kavach 3.14.2 declare that sigil.
+6.7.24 folds patra 1.17.3 and sigil 3.14.9, and libro 2.15.0, which resolves first, declares exactly those.
 `cyrius deps` refuses to overwrite a folded leaf ("refusing to overwrite stdlib leaf"), so
 `lib/sigil.cyr` and `lib/patra.cyr` are the fold's bytes and `lib/` matches the snapshot with
-**zero** files differing — and the lock's sigil and patra lines now name those same versions. At
-0.1.10 the sigil line named agnosai 2.1.2's 3.13.5. The hold that agnosai 2.0.5 needed —
+**zero** files differing — and the lock's sigil and patra lines name those same versions. The hold that agnosai 2.0.5 needed —
 because no published Cyrius folded 1.13.10 at the time — is **not** reintroduced
 here and must not be. The general rule: taking a patra version through a transitive
 `[deps.patra]` obliges a Cyrius pin that folds the same version; the two are one

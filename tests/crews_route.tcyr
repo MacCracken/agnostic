@@ -716,6 +716,163 @@ fn test_no_crew_is_lost_at_the_engine_cap() {
     assert_eq(lost, 0, "⭐ and none was lost to the engine's eviction");
 }
 
+# ⭐ Nor is one when nothing sweeps at all (0.4.7). The collector is up to 350 ms from one look at the
+# engine to the next, and longer when tasks a model answered have finished, as it writes a synced row for
+# each. More than 1000 crews can end in that time: at 3,400 a second and more, 1,502 to 2,105 of 5,400
+# read `unknown`, and `interrupted` after a restart. A submit now reads the engine itself when crews may
+# be waiting to be read, so nothing here depends on how late the collector is.
+fn test_no_crew_is_lost_when_no_sweep_comes() {
+    test_group("crews/engine-cap-no-sweep");
+
+    var a = arena_allocator(262144);
+    var sa = arena_allocator(262144);
+    agnostic_engine_reset();
+    agnostic_ledger_reset();
+    agnostic_engine_init(agnostic_config_from_env());
+
+    var ids = vec_new();
+    var total = AGNOSAI_MAX_RETAINED_CREWS + 300;
+    var most = 0;
+    var i = 0;
+    while (i < total) {
+        var resp = agnostic_route_dispatch_a(a, AGNOSTIC_METHOD_POST, str_from("/api/v1/crews"),
+          str_from(_T_BODY), 1048576, 0);
+        vec_push(ids, str_clone(agnostic_req_str(agnostic_response_body(resp), AGNOSTIC_JK_CREW_ID)));
+        reset_via(a);
+        # Time for this crew to finish, as above: only a finished crew can be evicted.
+        sleep_ms(1);
+        var held = agnostic_engine_crew_count();
+        if (held > most) { most = held; }
+        i = i + 1;
+    }
+    assert_eq(most > AGNOSTIC_ENGINE_UNREAD_MAX / 2, 1, "crews did gather unread in the engine");
+    assert_eq(most < AGNOSAI_MAX_RETAINED_CREWS, 1, "⭐ and never as many as it evicts at");
+    assert_eq(arena_used(allocator_state(_agnostic_unread_arena)), 0, "⭐ and the reads gave back what they took");
+
+    var waited = 0;
+    while (waited < 600 && agnostic_engine_crew_count() > 0) {
+        agnostic_collector_sweep_a(sa);
+        reset_via(sa);
+        sleep_ms(10);
+        waited = waited + 1;
+    }
+    var completed = 0;
+    i = 0;
+    while (i < total) {
+        var e = agnostic_ledger_entry(vec_get(ids, i));
+        if (e == 0 || agnostic_ledger_status(e) == AGNOSTIC_CREW_COMPLETED) { completed = completed + 1; }
+        i = i + 1;
+    }
+    assert_eq(completed, total, "⭐ and none was lost");
+}
+
+# The event that carries task `tid`'s answer, as the engine sends one for each task a model answered.
+fn _t_answer(id: Str, tid) {
+    var d = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(d, str_from("task_id"), bayan_json_v_str_new(str_from(tid)));
+    bayan_json_v_obj_set(d, str_from("token"), bayan_json_v_str_new(str_from("answer")));
+    bayan_json_v_obj_set(d, str_from("complete"), bayan_json_v_bool_new(1));
+    return agnosai_crew_event_new(id, str_from("token"), d);
+}
+
+# The task ids of the answers kept for crew `id`, in the order they were written, a space after each.
+fn _t_kept_ids(a, id: Str) {
+    var pairs = agnostic_crews_partials_a(a, id);
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < vec_len(pairs)) {
+        str_builder_add(sb, load64(vec_get(pairs, i)));
+        str_builder_add_cstr(sb, " ");
+        i = i + 1;
+    }
+    return str_builder_build(sb);
+}
+
+# ⭐ The read before a submit writes nothing (0.4.7): a request would wait for other crews' syncs, one
+# for each task they finished. What their tasks answered is owed on the entry, which stays live until
+# the collector has written it.
+fn test_the_read_before_a_submit_writes_nothing() {
+    test_group("crews/room-owes");
+
+    agnostic_store_close();
+    sys_unlink(_T_CREWDB);
+    patra_init();
+    agnostic_store_open(str_from(_T_CREWDB));
+    agnostic_crews_ensure();
+    var a = arena_allocator(262144);
+    var sa = arena_allocator(262144);
+    agnostic_engine_reset();
+    agnostic_ledger_reset();
+    agnostic_engine_init(agnostic_config_from_env());
+
+    var resp = agnostic_route_dispatch_a(a, AGNOSTIC_METHOD_POST, str_from("/api/v1/crews"),
+      str_from(_T_BODY), 1048576, 0);
+    var id = agnostic_req_str(agnostic_response_body(resp), AGNOSTIC_JK_CREW_ID);
+    var e = agnostic_ledger_entry(id);
+    var o = agnostic_engine_orchestrator();
+    while (agnosai_event_sub_closed(load64(e + AGNOSTIC_LE_SUB)) == 0) { sleep_ms(1); }
+
+    # A placeholder crew sends no answers, so its events are swapped for a model's: two, then the end.
+    var bus = agnosai_event_bus_new();
+    store64(e + AGNOSTIC_LE_SUB, agnosai_event_bus_subscribe(bus, id));
+    var tx = agnosai_event_bus_sender(bus, id);
+    agnosai_event_sender_send(tx, _t_answer(id, "t-1"));
+    agnosai_event_sender_send(tx, _t_answer(id, "t-2"));
+    agnosai_event_bus_remove(bus, id);
+
+    # A crew still running is the collector's: it cannot be evicted, so there is nothing to hurry for.
+    var state = agnosai_orchestrator_crew(o, id);
+    agnosai_crew_state_with_status(state, AGNOSAI_CREW_RUNNING);
+    assert_eq(_agnostic_crew_take_ended_a(sa, e, id), 0, "a crew that has not ended is left as it is");
+    assert_eq(agnostic_ledger_event_count(e), 0, "with its events where they were");
+    agnosai_crew_state_with_status(state, AGNOSAI_CREW_COMPLETED);
+
+    assert_eq(_agnostic_crew_take_ended_a(sa, e, id), 1, "the crew that ended is read");
+    reset_via(sa);
+    assert_eq(agnostic_engine_crew_count(), 0, "and leaves the engine");
+    assert_eq(agnostic_ledger_status(e), AGNOSTIC_CREW_COMPLETED, "the ledger has its status");
+    assert_eq(agnostic_ledger_event_count(e), 2, "and its events");
+    assert_eq(agnostic_crews_partial_count(), 0, "⭐ and nothing was written");
+    assert_eq(agnostic_crews_doc_a(sa, id), 0, "its outcome neither");
+    assert_eq(_agnostic_crew_take_ended_a(sa, e, id), 0, "a crew that has left the engine is not read again");
+
+    agnostic_crew_collect_a(sa, e, id);
+    var pairs = agnostic_crews_partials_a(sa, id);
+    assert_eq(vec_len(pairs), 2, "⭐ the next look writes both answers");
+    assert_eq(str_eq_cstr(load64(vec_get(pairs, 0)), "t-1"), 1, "in the order they came");
+    agnostic_crew_collect_a(sa, e, id);
+    assert_eq(agnostic_crews_partial_count(), 2, "and only once");
+
+    # Two reads before a submit leave an answer each, and the collector's own look then finds one more.
+    var third = vec_new_a(sa);
+    vec_push_a(sa, third, _t_answer(id, "t-3"));
+    agnostic_ledger_owe_finals(e, third);
+    var fourth = vec_new_a(sa);
+    vec_push_a(sa, fourth, _t_answer(id, "t-4"));
+    agnostic_ledger_owe_finals(e, fourth);
+    bus = agnosai_event_bus_new();
+    store64(e + AGNOSTIC_LE_SUB, agnosai_event_bus_subscribe(bus, id));
+    agnosai_event_sender_send(agnosai_event_bus_sender(bus, id), _t_answer(id, "t-5"));
+    agnosai_event_bus_remove(bus, id);
+    agnostic_crew_collect_a(sa, e, id);
+    assert_eq(agnostic_crews_partial_count(), 5, "⭐ a second read adds to what is owed, and replaces nothing");
+    assert_eq(str_eq_cstr(_t_kept_ids(sa, id), "t-1 t-2 t-3 t-4 t-5 "), 1,
+      "⭐ and what is owed is written before what came after it");
+
+    # An entry whose outcome is stored first still owes them, so nothing may take it away.
+    var more = vec_new_a(sa);
+    vec_push_a(sa, more, agnosai_crew_event_new(id, str_from("token"), bayan_json_v_obj_new()));
+    assert_eq(agnostic_ledger_owe_finals(e, more), 1, "one more is owed");
+    agnostic_ledger_flush_a(sa, e);
+    assert_neq(agnostic_crews_doc_a(sa, id), 0, "the outcome is stored");
+    assert_eq(agnostic_ledger_is_live(e), 1, "⭐ and an entry that owes an answer is still live");
+    assert_eq(_agnostic_ledger_evictable_locked(e), 0, "⭐ and is not let go");
+    assert_eq(agnostic_ledger_take_owed_a(sa, e, vec_new_a(sa)), 1, "once they are taken");
+    assert_eq(agnostic_ledger_is_live(e), 0, "it is not");
+    assert_eq(_agnostic_ledger_evictable_locked(e), 1, "and can go");
+    agnostic_store_close();
+}
+
 # A crew of `n` tasks, as a body.
 fn _t_body_of(n) {
     var sb = str_builder_new();
@@ -1361,7 +1518,8 @@ fn test_explain_limit() {
 }
 
 # The inference call's ceiling reaches agnosai (0.1.14): AGNOSTIC_LLM_TIMEOUT_SECS with a
-# gateway configured sets agnosai's chat timeouts at mount, and bounds the other two by it.
+# gateway configured sets agnosai's chat timeouts at mount. A connect is held to 10 s of it, and
+# a read to all of it: the gateway sends nothing until it has the whole answer (0.4.7).
 fn test_llm_timeout_reaches_the_engine() {
     test_group("crews/llm-timeout");
 
@@ -1372,6 +1530,14 @@ fn test_llm_timeout_reaches_the_engine() {
     agnostic_engine_reset();
     assert_eq(agnostic_engine_init(cfg), 1, "the engine mounts with a gateway and a ceiling");
     assert_eq(agnosai_hoosh_total_timeout_ms(), 5000, "the call's whole-exchange ceiling is the configured one");
+    assert_eq(sandhi_http_options_get_connect_ms(_AGNOSAI_HOOSH_OPTS), 5000, "which a connect is held to as well");
+    store64(cfg + AGNOSTIC_CFG_LLM_SECS, 1800);
+    agnostic_engine_reset();
+    assert_eq(agnostic_engine_init(cfg), 1, "it mounts with one of half an hour");
+    assert_eq(agnosai_hoosh_total_timeout_ms(), 1800000, "an exchange may take it");
+    assert_eq(sandhi_http_options_get_read_ms(_AGNOSAI_HOOSH_OPTS), 1800000,
+      "⭐ and so may the wait for its first byte");
+    assert_eq(sandhi_http_options_get_connect_ms(_AGNOSAI_HOOSH_OPTS), 10000, "and a connect 10 s of it");
     agnosai_hoosh_set_timeouts(AGNOSAI_HOOSH_CONNECT_MS, AGNOSAI_HOOSH_IO_MS, AGNOSAI_HOOSH_TOTAL_MS);
     assert_eq(agnosai_hoosh_total_timeout_ms(), before, "restored for the suites after this one");
     agnostic_engine_reset();
@@ -1456,6 +1622,8 @@ fn main() {
     test_events_gap();
     test_a_finished_crew_leaves_the_engine();
     test_no_crew_is_lost_at_the_engine_cap();
+    test_no_crew_is_lost_when_no_sweep_comes();
+    test_the_read_before_a_submit_writes_nothing();
     test_collecting_does_not_wait_for_the_write();
     test_a_cancelled_crew_keeps_its_results_at_retirement();
     test_collector_without_a_poller();

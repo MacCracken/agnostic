@@ -1,15 +1,15 @@
-commit	e71909a8aa5e8b2a07cb6f24eb360659c0acecad	agnosai	https://github.com/MacCracken/agnosai.git	2.8.7
-commit	ccdcd9c035e205c1373b3c0d2c5878004da6edbc	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel.git	2.5.6
+commit	d86bf382ed445f8b5193d2901b2952627f58d014	agnosai	https://github.com/MacCracken/agnosai.git	2.9.1
+commit	f54292609a887c8661032d92b70ab74169438399	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel.git	2.5.7
 commit	43e92febc72c5486dba239aaef3aa323df2b88c6	bhava	https://github.com/MacCracken/bhava.git	3.1.3
-commit	1503109df263d74006ae16f76a4c4209b680a49d	bote	https://github.com/MacCracken/bote.git	3.8.15
-commit	6d9b98f8e02b766aad66449e74948ff590bc0003	kavach	https://github.com/MacCracken/kavach.git	3.14.9
-commit	f4a31a450a112587d6fcc46a946e1b6061878e6f	libro	https://github.com/MacCracken/libro.git	2.11.3
-commit	40b827f275c452f592e0735b19b0cb47448c2794	majra	https://github.com/MacCracken/majra.git	2.13.0
-commit	efa2e34aefcb1dc65a01e734b2b19bfe18b10c7f	patra	https://github.com/MacCracken/patra.git	1.16.6
+commit	8a674a1ea5ec2159c7567943b956133442738895	bote	https://github.com/MacCracken/bote.git	3.9.0
+commit	f9f17e327f7bb5963aa7e17e78c33a14b6adf7a5	kavach	https://github.com/MacCracken/kavach.git	3.14.10
+commit	6620ea417561ce8c36d024fa9f85376d6ecd53fe	libro	https://github.com/MacCracken/libro.git	2.15.0
+commit	3102ac2e8a09fcfe843b3e3e7b72c29dd2cfabd4	majra	https://github.com/MacCracken/majra.git	2.13.1
+commit	8b02436de0d5ff709fab61eddef02f8bec6bd15d	patra	https://github.com/MacCracken/patra.git	1.17.3
 commit	0088b1f997233ebd2dbff3dae2796a714c0b5c20	sigil	https://github.com/MacCracken/sigil.git	3.14.9
-commit	cdb74e281920da6130bd48f1de37d9b150ab0d3d	tyche	https://github.com/MacCracken/tyche.git	1.2.2
-8031b93329badaf22a0234d8a8d6be9518f7d103ce6bdf9b4602bf7011aa5e58  lib/agnosai.cyr
-807532a0cfad2147fdb6ecebea11a5e2224611d89454349545f50b3daed59d9d  lib/ai-hwaccel.cyr
+commit	0147b197ac5c7dc8abc3bf10e5f84e63bf824c70	tyche	https://github.com/MacCracken/tyche.git	1.2.3
+13fdc1b4cabf6a0cdcaeb875eb81a696e1ddcc1c1ce26782c82fb0db193fb867  lib/agnosai.cyr
+c905cc747efa6a810c9aa8aefe5db9c6e4c7522a644a5073cdeced960515829f  lib/ai-hwaccel.cyr
 fa27785c5bd852b58a8194d8270d66595668fb48ef31ed9e5bdca903f6e3e474  lib/alloc.cyr
 f952980af337ed029e5845c133be16e808c8f9c1bdd30314eda097ddc6044649  lib/alloc_agnos.cyr
 4e0c65176fa134a0dcb2d0b84f9047a57f77ec8dd93add6580690550708690c6  lib/alloc_cx.cyr
@@ -31,7 +31,7 @@ a595ce019c0003a95c271574ec3332d6992ed838b86115eb159777e952627723  lib/async_win.
 23370d016875106218809a89e8115ba5079137bcebe8ba07ffa54f33bbe90cf9  lib/bayan.cyr
 61c67b1412ccde920c02ecc3112c0dd27ce1b749201b2e7f6e0a03c23b1b7446  lib/bench.cyr
 b8bf05f0a91031f2157204c6a7b0965c01ae3cb2ff6f0efef986fbff102faa99  lib/bhava.cyr
-59c7c9f226bf360badceec0718672ce1efcf15a161bdde90c3eef5bfc32e2998  lib/bote-core.cyr
+fc367f6996ae00fd06118edad90fa92e9b52696d02eaef7a001538339eb1ae69  lib/bote-core.cyr
 d3106568aba674ffa99ad15542ba2accd648707e4c3172d4e5ca3bf8f49b765b  lib/bounds.cyr
 b99081e633d572569ee63c6a915fe4aa39b3ac4ff5665c08cc4c9416ed2f6928  lib/boxed.cyr
 09c4d27912d9cd18e36a0e24b6d5d1771aecd8b57661813d3886844494e2c2be  lib/callback.cyr
@@ -58,12 +58,12 @@ fec918f10da3d3614fd0797a6ad35cd00165247f1344826c7c5ea358fb66d65a  lib/hashseed.c
 cf772b88b69f18a06c60875178315acc1d34e0af41070bde771d5db1406e4846  lib/heap.cyr
 2e5fb35b7e735d97ee129bb5904fe722378b59a4a5a138022d9f27f16fa9af03  lib/http.cyr
 f7a1e1c439d65f16083216151eeea6fb0a69069ef2c1d622dac9a1723e3bc17b  lib/io.cyr
-bc5cb1f506fc88daf743c687cb48509f0fd023eacf79c8634ca6d8b32c3ef0d8  lib/kavach.cyr
+aa2423fdb370c421b0751b4d4a8637da2c2c8ac9f72d8388dfbb40786c57e138  lib/kavach.cyr
 21eb285295ceb33162b516cdaf87b5861bbb8ce821e1b22dd9f8ff31198f3a5b  lib/keccak.cyr
-57d0fb6111127ee0305b6525ca90a790e001c1e7f705b3a9a72ed2db96a3c341  lib/libro.cyr
+37ec4c610a2714d411163e8fe01a7b64ec0352ec667627965868c151e8f34041  lib/libro.cyr
 af05f6b5ad67b9379f0d8d747255c7763d0209e1e5b51fe16a872d184673af35  lib/log.cyr
 506c57c069a7e7417af64168294ec6668997c20a8190f9f25f37b0d358b21032  lib/mabda.cyr
-df88b5cf68aa94ddd132cf9a71dc23dcdc325bf418cd5d8c9ec99af9c600358e  lib/majra.cyr
+07b882d8e7583eeb3f579dc45daefadb5ac5ff7933364286e1775cedd5d7f75e  lib/majra.cyr
 78511366f70d883cf9b5549813b7dc5d1e6bb80e0af6c2ba5ff39b0d11e19232  lib/math.cyr
 6dd97a24660dddfea031c2910d2b4db65403506430e2d7866894c3136c798ad3  lib/mmap.cyr
 20f45c94b1f52dc69f2ebd2b6be976d94c80d6a4b220b13e770ac041aadd2409  lib/net.cyr
@@ -122,7 +122,7 @@ f63a88bf2dc1995eff471ef344bd27f1f543f1ddded44b1c5cef1978f0d58c7f  lib/tls_native
 127ba2d8f55b225c36601bfd76eb41262560f158109f9c9843e9e47cab70673d  lib/tls_native_keysched.cyr
 427d38eb92e6e5ab72c24b9611f9a01b3e204a1fb7fdc494e6202db77673b4b5  lib/tls_native_lowlevel.cyr
 75a3a766dea6b310403ee28bb9186c4eceb81ef12e21087de39b775c3211a603  lib/trait.cyr
-cdf5d0065ef403effbc04ae15fbf0acdc1bdfedd82b58f866ebd85ba12da5e99  lib/tyche.cyr
+3ceed4a0f657591e72047fe2fd0b566d27529f60cc6de4a05c7b91bac2f18cff  lib/tyche.cyr
 14db1b80f8b55bcc277ae91785b740fb40a55ca747135bf9beebc20782690275  lib/unicode/_cased_data.cyr
 3e6bb67f8f0f6a3aba9527ce999ac8b9a3d1c0cd08ed6747a9eee21e1def8207  lib/unicode/_casefold_data.cyr
 fc99c37cac93c3ca2cae66abd5d6e0d773e49311dfafc923ff67287fa27e95d6  lib/unicode/_categories_data.cyr

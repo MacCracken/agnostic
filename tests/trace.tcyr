@@ -205,6 +205,45 @@ fn test_begin() {
     assert_neq(AGNOSTIC_TRACE_PARENT_SLOT, AGNOSTIC_TRACE_SLOT, "and is its own");
 }
 
+# What `AGNOSTIC_OTEL_INBOUND` makes of a caller's header (0.4.7). `test_begin` is `honour`, the default.
+fn test_begin_inbound() {
+    test_group("trace/inbound");
+    var a = arena_allocator(65536);
+    var off = str_from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00");
+    var r = _t_req("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\r\n");
+
+    var tp = agnostic_trace_begin_a(a, str_data(r), str_len(r));
+    assert_eq(_t_same_bytes(tp, off, 53, 55), 1, "honour: not sampled stays not sampled");
+    assert_eq(agnostic_trace_link(), 0, "and it is joined, not linked");
+
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RECORD);
+    tp = agnostic_trace_begin_a(a, str_data(r), str_len(r));
+    assert_eq(str_eq(str_sub(tp, 53, 2), str_from("01")), 1, "⭐ record: it is sampled");
+    assert_eq(_t_same_bytes(tp, off, 0, 36), 1, "in the caller's trace");
+    assert_eq(str_eq(agnostic_trace_parent(), off), 1, "under the caller's span");
+    assert_eq(agnostic_trace_link(), 0, "with nothing to link");
+    var odd = _t_req("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fa\r\n");
+    tp = agnostic_trace_begin_a(a, str_data(odd), str_len(odd));
+    assert_eq(str_eq(str_sub(tp, 53, 2), str_from("fb")), 1, "and its other flags are kept");
+    odd = _t_req("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0b\r\n");
+    tp = agnostic_trace_begin_a(a, str_data(odd), str_len(odd));
+    assert_eq(str_eq(str_sub(tp, 53, 2), str_from("0b")), 1, "as is one sampled already");
+
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RESTART);
+    tp = agnostic_trace_begin_a(a, str_data(r), str_len(r));
+    assert_eq(_t_same_bytes(tp, off, 3, 35), 0, "⭐ restart: a trace of its own");
+    assert_eq(str_eq(str_sub(tp, 53, 2), str_from("01")), 1, "sampled");
+    assert_eq(agnostic_trace_parent(), 0, "with no parent");
+    assert_eq(str_eq(agnostic_trace_link(), off), 1, "⭐ and the caller's as its link");
+    var none = _t_req("");
+    agnostic_trace_begin_a(a, str_data(none), str_len(none));
+    assert_eq(agnostic_trace_link(), 0, "a request that brings none links to none");
+    agnostic_trace_begin_a(a, str_data(r), str_len(r));
+    agnostic_trace_clear();
+    assert_eq(agnostic_trace_link(), 0, "and clear resets it");
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_HONOUR);
+}
+
 fn main() {
     alloc_init();
     # See the header — without this the first trace_set segfaults.
@@ -217,6 +256,7 @@ fn main() {
     test_valid();
     test_child();
     test_begin();
+    test_begin_inbound();
     return assert_summary();
 }
 

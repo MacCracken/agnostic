@@ -21,15 +21,13 @@ note() { printf '  %s\n' "$1"; }
 # `src/`-only sweep is the easy mistake, and `.tcyr` files are two-fifths of the
 # tree by count.
 #
-# `benches/*.bcyr` are covered too, added 2026-08-10. They were in neither this
-# loop nor CI, and three of the six had rotted into hard compile errors against a
-# src/ that moved under them — 50 of 79 benchmarks silently not running. fmt and
-# lint below would not have caught that (only compiling does, which is now a CI
-# step), but leaving benches/ out of the sweep entirely is what let it go unseen.
+# The benchmarks, `tests/*.bcyr`, are covered too. Until 0.4.7 both loops looked for
+# them in `benches/`, which this repo has not got, and so did CI's Benchmarks step,
+# which is what compiles and runs them.
 n=0
 for f in $(find src -name "*.cyr" | sort) $(find tests -name "*.tcyr" | sort) \
          $(find tests -name "*.cyr" | sort) \
-         $(find benches -name "*.bcyr" | sort) \
+         $(find tests -name "*.bcyr" | sort) \
          $(find examples -name "*.cyr" 2>/dev/null | sort); do
     [ -e "$f" ] || continue
     n=$((n + 1))
@@ -46,11 +44,11 @@ echo "fmt: $n files"
 # The rule is what keeps a deferral from quietly becoming permanent.
 n=0
 # `tests/**/*.cyr` — code the suites share (`tests/support/`, 0.1.15) — is linted like `src/`, and
-# so are the suites since 0.2.2. A JSON fixture cannot be split, because Cyrius has no adjacent-literal
-# concatenation, so a line holding one carries `#skip-lint`.
+# so are the suites since 0.2.2. A line holding a JSON fixture carries `#skip-lint`: it could not be split
+# when they were written. Since cyrius 6.7.19 a `+` joins literals at compile time, so a new one can be.
 for f in $(find src -name "*.cyr" | sort) $(find tests -name "*.cyr" | sort) \
          $(find tests -name "*.tcyr" | sort) \
-         $(find benches -name "*.bcyr" | sort) \
+         $(find tests -name "*.bcyr" | sort) \
          $(find examples -name "*.cyr" 2>/dev/null | sort); do
     [ -e "$f" ] || continue
     n=$((n + 1))
@@ -178,11 +176,12 @@ echo "vet + deny: ok"
 # reported it: every other gate reads src/, and the build happily compiles
 # whatever bytes lib/ holds.
 #
-# The mechanism is that each [deps.NAME] carries `path = "../NAME"` alongside
-# `git`/`tag`, and the local path WINS. So a developer whose sibling checkout
-# has moved ahead builds against a version the manifest does not name, while CI
-# — which has no sibling checkouts — resolves the tag and builds something
-# else. Here that was kavach 3.11.0 locally against 3.9.3 in CI.
+# The mechanism was that each [deps.NAME] carried `path = "../NAME"` alongside
+# `git`/`tag`, and the local path won. So a developer whose sibling checkout
+# had moved ahead built against a version the manifest did not name, while CI
+# — which has no sibling checkouts — resolved the tag and built something
+# else. Here that was kavach 3.11.0 locally against 3.9.3 in CI. The manifest
+# has no `path` since, and cyrius takes one only when asked to since 6.7.6.
 #
 # Mutation-verified: restoring the stale 3.9.3 hash makes this print
 # `FAIL: lib/kavach.cyr (hash mismatch)` and exit 1.
@@ -222,17 +221,11 @@ fi
 # snapshot's 1.1.3 — and `deps --verify` reported "105 verified, 0 failed",
 # because the lock had been regenerated from the stale file.
 #
-# Root cause, confirmed by controlled mutation: **`cyrius lib sync` skips on
-# file SIZE, not content.** A same-size edit survives `--full` (a one-character
-# swap is not restored); a size-changing edit is synced. A version-comment bump
-# like `1.1.2` -> `1.1.3` is exactly size-neutral, so a patch release whose only
-# change is the stamp never lands. Filed upstream.
-# **Recursive**, and that is not cosmetic. `cyrius lib sync` copies only the
-# top level, so the snapshot's `unicode/` subdirectory never lands — and since
-# `src/sandbox/oci.cyr` began calling `unicode_category` for oracle-exact
-# `is_alphanumeric`, those files are load-bearing and vendored BY HAND. Nothing
-# upstream will keep them current, so this gate is the only thing that notices
-# when they go stale.
+# The cause then was that `cyrius lib sync` compared file SIZES, so a patch release whose only
+# change was its stamp never landed, and that it copied the top level alone, so `unicode/` was
+# vendored by hand. Neither holds at 6.7.24: `lib sync --full` puts back an edit of the same size,
+# and fills `unicode/`. The comparison stays, **recursive**, because `cyrius deps` still lays a
+# dependency's own copy over the snapshot (below).
 _snap="$HOME/.cyrius/versions/$(grep '^cyrius = ' cyrius.cyml | sed 's/.*"\(.*\)"/\1/')/lib"
 if [ -d "$_snap" ]; then
     # **No file is allowed to differ.** An allowance for `sakshi.cyr` lived here

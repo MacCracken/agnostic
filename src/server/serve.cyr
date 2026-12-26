@@ -25,10 +25,11 @@
 # listing over the arena leaked on every call, and a client with READ permission could exhaust
 # the process.
 #
-# ⚠ **The arena must be at least the body cap (`agnostic_serve_arena_bytes`).** An allocation
-# larger than the chunk size gets a chunk of its own, in front of the next, and a chunk too
-# small for what comes next is not looked at again. Bodies that each grew by 16 B kept a whole
-# chunk per request, 880 KB each, until the arena's chunks were larger than any body.
+# **The arena is at least the body cap (`agnostic_serve_arena_bytes`),** so a body is one chunk.
+# Until cyrius 6.7.19 it had to be: an allocation larger than the chunk size got a chunk of its own,
+# and one too small for what came next was not looked at again, so bodies that each grew by 16 B kept a
+# whole chunk a request, 880 KB each. An arena goes back to every chunk it has now, and doubles what it
+# adds, which bounds an answer over the cap as well.
 #
 # ## Only run_pooled populates the arena
 #
@@ -180,7 +181,8 @@ fn _agnostic_serve_span_status(code): i64 {
 #
 # Its identity is the request's trace id (`agnostic_trace_current`) — the span id the crews
 # it submits name as their parent, and its log lines carry — under the inbound traceparent
-# when there was one (`agnostic_trace_parent`). Named `<method> <route>`; a method agnostic
+# when there was one (`agnostic_trace_parent`), or linked to it when it was not joined
+# (`agnostic_trace_link`). Named `<method> <route>`; a method agnostic
 # does not serve is `_OTHER`, so a client cannot mint span names, and a request no route
 # matched is named by its method alone. `url.path` drops the query, which can carry
 # anything.
@@ -197,6 +199,9 @@ fn _agnostic_serve_record_span_a(a, method, path: Str, rctx, status, start_ns): 
     var parent_sc = 0;
     var parent = agnostic_trace_parent();
     if (parent != 0) { parent_sc = agnosai_otlp_span_context_parse_a(a, parent); }
+    var link_sc = 0;
+    var link = agnostic_trace_link();
+    if (link != 0) { link_sc = agnosai_otlp_span_context_parse_a(a, link); }
 
     var name = agnostic_method_name(method);
     if (name == 0) { name = "_OTHER"; }
@@ -205,8 +210,8 @@ fn _agnostic_serve_record_span_a(a, method, path: Str, rctx, status, start_ns): 
     if (pattern != 0) { route = str_from_a(a, pattern); }
     var span = agnosai_http_server_span_a(a, str_from_a(a, name), route,
       agnostic_path_only_a(a, path), str_from_a(a, "http"), status);
-    return agnosai_telemetry_record_span_in(span, self_sc, parent_sc, start_ns, clock_epoch_ns(),
-      _agnostic_serve_span_status(status));
+    return agnosai_telemetry_record_span_linked(span, self_sc, parent_sc, start_ns, clock_epoch_ns(),
+      _agnostic_serve_span_status(status), link_sc);
 }
 
 # A request header as a `Str` in `a`, or 0 when the request does not carry it. `name` is
@@ -349,10 +354,6 @@ fn agnostic_serve_arena_bytes(cfg): i64 {
 }
 
 # Build sandhi server options from config.
-#
-# ⚠ `sandhi_server_options_idle_ms` and `_max_conns` have no `opts == 0` guard —
-# they store through the pointer unconditionally. Check once here rather than
-# relying on every setter.
 fn agnostic_serve_options(cfg): i64 {
     var o = sandhi_server_options_new();
     if (o == 0) { return 0; }
@@ -365,10 +366,15 @@ fn agnostic_serve_options(cfg): i64 {
     if (idle <= 0) { idle = AGNOSTIC_DEFAULT_IDLE_MS; }
     sandhi_server_options_idle_ms(o, idle);
 
-    # A connection holds a worker while it is read, so this is what an idle socket can cost.
+    # A connection holds a worker while it is read, so this and the idle limit, whichever is sooner, are
+    # what an idle socket can cost.
     var budget = agnostic_config_request_ms(cfg);
     if (budget <= 0) { budget = AGNOSTIC_DEFAULT_REQUEST_MS; }
     sandhi_server_options_request_ms(o, budget);
+
+    # And this is how many of the workers one address can hold (0.4.7, audit S2). sandhi answers a
+    # connection past it 503 before it takes a worker.
+    sandhi_server_options_max_conns_per_peer(o, agnostic_config_peer_conns(cfg));
 
     var backlog = agnostic_config_backlog(cfg);
     if (backlog <= 0) { backlog = AGNOSTIC_DEFAULT_BACKLOG; }
@@ -387,8 +393,9 @@ fn agnostic_serve_options(cfg): i64 {
 # 0600: the store holds password hashes and crew output, and the trail what everyone did.
 var AGNOSTIC_STORE_FILE_MODE = 384;
 
-# Close a store file to everyone but its owner. patra creates its files 0644. A failure is
-# logged and not fatal: the server can still run, on a filesystem that has no modes.
+# Close a store file to everyone but its owner. patra creates its files so since 1.17.0, and this closes
+# one made before that, by agnostic 0.4.5 or older. A failure is logged and not fatal: the server can
+# still run, on a filesystem that has no modes.
 fn _agnostic_serve_restrict(path: Str): i64 {
     if (sys_chmod(str_cstr(path), AGNOSTIC_STORE_FILE_MODE) < 0) {
         agnostic_log_kv_str(SK_WARN, "could not restrict a store file to its owner", 44, "path", 4, path);
@@ -467,6 +474,7 @@ fn agnostic_serve_mount(cfg): i64 {
     }
 
     agnostic_metrics_set_token(agnostic_config_metrics_token(cfg));
+    agnosai_telemetry_set_inbound(agnostic_config_otel_inbound(cfg));
 
     # Which peer may say who the client is. Off, and `X-Forwarded-For` is ignored, unless the
     # operator named one: every client behind an unnamed proxy shares the proxy's login bucket.
@@ -618,10 +626,11 @@ fn agnostic_serve_mount(cfg): i64 {
             var buid = agnostic_auth_bootstrap_a(ba, be, bp);
             if (buid == 0) {
                 # The only reachable causes here are a refused password (the
-                # Argon2 pool is up by now, so this is a CSPRNG or arena fault)
-                # or an email the store would truncate. Both are fatal: starting
-                # with an unusable identity surface is the case above.
-                sakshi_error("could not create the bootstrap administrator; refusing to start", 63);
+                # Argon2 pool is up by now, so this is a CSPRNG or arena fault),
+                # an email the store would truncate, or a write the store answered
+                # with an error. Each is fatal: starting with an unusable identity
+                # surface is the case above.
+                sakshi_error("the bootstrap administrator may not be stored; refusing to start", 64);
                 return 0;
             }
             # ⚠ The email and uid are logged; the password is NOT.
@@ -654,7 +663,7 @@ fn agnostic_serve_mount(cfg): i64 {
     # After the audit chain opens, so each one is recorded; before `run_pooled`, so no
     # request — `/ready` (ADR 0001) included — is answered until it is done, and no
     # readiness check is needed. ⚠ Not fatal: a crew it cannot write keeps its row and
-    # is retried at the next start, and nothing else reads that row meanwhile.
+    # is looked at again at the next start, and nothing else reads that row meanwhile.
     var interrupted = agnostic_crews_interrupt_inflight();
     if (interrupted > 0) {
         agnostic_log_kv_int(SK_WARN, "crews in flight at the last stop are now interrupted", 52,

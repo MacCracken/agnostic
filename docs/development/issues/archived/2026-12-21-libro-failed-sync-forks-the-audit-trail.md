@@ -3,7 +3,20 @@
 **Discovered:** 2026-12-21, by libro, after its 2.15.0 audit.
 **Severity:** Medium. It takes an I/O error, but one is enough, and the verdict stays for good.
 **Affects:** agnostic 0.2.1 to 0.4.6, `_agnostic_audit_record_locked` (`src/engine/audit.cyr:548`).
-**Status:** Open.
+**Status:** Closed in 0.4.7, with libro 2.15.0.
+
+## How it was closed
+
+- After an append that failed, `patrastore_has` says whether the store holds the entry. Held: it is counted and shown, the
+  head stays on it, the log says "audit entry stored, not synced", and the answer is 0, so a tool call it was written ahead
+  of does not run. Not held, or not readable: the head goes back and the entry counts as dropped, as before.
+- The head an open takes is refused only when the last entry's stored hash is no hash, 64 lowercase hex digits, and not when
+  that entry fails `entry_verify`, as proposed below. libro refuses an append for the first alone. An entry whose text was
+  altered keeps its place in the chain, so the one after it still links and the trail shows one break, not two.
+- `tests/audit.tcyr`: `audit/failed-sync` is the test below, and `audit/damaged-head` the one for libro 2.15.0. Both fail
+  without the repair.
+
+The rest of this file is as it was filed.
 
 ## What happens
 

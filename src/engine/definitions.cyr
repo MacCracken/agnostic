@@ -55,7 +55,7 @@
 # So **a row written before 0.3.0 needed no migration**: it has no colon, and it belongs to `_`,
 # as a crew stored before 0.1.9 does (ADR 0008). The stored document still holds the bare key.
 
-# What a store operation reports. Unchanged from M3, so no caller moved.
+# What a store operation reports.
 enum AgnosticDefResult {
     AGNOSTIC_DEF_OK           = 0;
     AGNOSTIC_DEF_EXISTS       = 1;
@@ -64,6 +64,7 @@ enum AgnosticDefResult {
     AGNOSTIC_DEF_PRECONDITION = 4;  # If-Match named another revision (0.1.15)
     AGNOSTIC_DEF_NO_VERSION   = 5;  # no such version: never saved, or past the cap (0.4.2)
     AGNOSTIC_DEF_UNFIT        = 6;  # a version the door would refuse today (0.4.2)
+    AGNOSTIC_DEF_FAILED       = 7;  # the store refused the write, or may not have kept it (0.4.7)
 }
 
 # How many decoded definitions the cache holds before it stops caching.
@@ -462,6 +463,19 @@ fn _agnostic_def_cache_put(key: Str, d): i64 {
     return 0;
 }
 
+# What a write of `key` that the store answered with an error reports. The caller holds the store lock.
+#
+# ⚠ **The cached record goes, because the row may have changed** (`store.cyr`, "A write that failed may
+# be in the file"), and the next read takes it from the file. Until 0.4.7 the record stayed: a replaced
+# definition was served in its old form, and a deleted one was still served, until the next start. And
+# the write answered MISSING, so a `PUT` or a `DELETE` said 404 for a definition that was there.
+fn _agnostic_def_write_failed_locked(key: Str): i64 {
+    agnostic_definitions_init();
+    map_delete(_agnostic_def_cache, key);
+    agnostic_log_kv_str(SK_ERROR, "a definition's write failed; it may be stored", 45, "key", 3, key);
+    return AGNOSTIC_DEF_FAILED;
+}
+
 # Store a definition under a key that must not already exist.
 #
 # ⚠ **Never an upsert.** `POST` to an existing key is a 409, because an upsert
@@ -484,16 +498,16 @@ fn agnostic_definitions_create_a(a, key: Str, def): i64 {
 fn _agnostic_definitions_create_locked_a(a, key: Str, def): i64 {
     if (key == 0 || def == 0) { return AGNOSTIC_DEF_MISSING; }
     var db = agnostic_store_db();
-    if (db == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (db == 0) { return AGNOSTIC_DEF_FAILED; }
     if (_agnostic_def_row_exists_locked(key) == 1) { return AGNOSTIC_DEF_EXISTS; }
 
     var doc = _agnostic_def_document_a(a, def);
-    if (doc == 0) { return AGNOSTIC_DEF_MISSING; }
-    if (_agnostic_def_version_keep_locked_a(a, key, doc) == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (doc == 0) { return AGNOSTIC_DEF_FAILED; }
+    if (_agnostic_def_version_keep_locked_a(a, key, doc) == 0) { return _agnostic_def_write_failed_locked(key); }
 
     var st = patra_prepare(db,
       "INSERT INTO agnostic_definitions (dkey, doc) VALUES (?, ?)");
-    if (st == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (st == 0) { return AGNOSTIC_DEF_FAILED; }
     patra_bind_text(st, 0, str_data(key), str_len(key));
     patra_bind_text(st, 1, str_data(doc), str_len(doc));
     var rc = patra_exec_prepared(db, st);
@@ -503,7 +517,7 @@ fn _agnostic_definitions_create_locked_a(a, key: Str, def): i64 {
     # ignoring it is how "created" goes out for a row that is not there — the
     # §3.1 shape, one layer down.
     if (rc == PATRA_ERR_FULL) { return AGNOSTIC_DEF_FULL; }
-    if (rc != PATRA_OK) { return AGNOSTIC_DEF_MISSING; }
+    if (rc != PATRA_OK) { return _agnostic_def_write_failed_locked(key); }
 
     _agnostic_def_cache_put(key, def);
     return AGNOSTIC_DEF_OK;
@@ -522,22 +536,22 @@ fn agnostic_definitions_replace(key: Str, def): i64 {
 fn _agnostic_definitions_replace_locked_a(a, key: Str, def): i64 {
     if (key == 0 || def == 0) { return AGNOSTIC_DEF_MISSING; }
     var db = agnostic_store_db();
-    if (db == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (db == 0) { return AGNOSTIC_DEF_FAILED; }
     if (_agnostic_def_row_exists_locked(key) == 0) { return AGNOSTIC_DEF_MISSING; }
 
     var doc = _agnostic_def_document_a(a, def);
-    if (doc == 0) { return AGNOSTIC_DEF_MISSING; }
-    if (_agnostic_def_version_seed_locked_a(a, key) == 0) { return AGNOSTIC_DEF_MISSING; }
-    if (_agnostic_def_version_keep_locked_a(a, key, doc) == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (doc == 0) { return AGNOSTIC_DEF_FAILED; }
+    if (_agnostic_def_version_seed_locked_a(a, key) == 0) { return _agnostic_def_write_failed_locked(key); }
+    if (_agnostic_def_version_keep_locked_a(a, key, doc) == 0) { return _agnostic_def_write_failed_locked(key); }
 
     var st = patra_prepare(db,
       "UPDATE agnostic_definitions SET doc = ? WHERE dkey = ?");
-    if (st == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (st == 0) { return AGNOSTIC_DEF_FAILED; }
     patra_bind_text(st, 0, str_data(doc), str_len(doc));
     patra_bind_text(st, 1, str_data(key), str_len(key));
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return AGNOSTIC_DEF_MISSING; }
+    if (rc != PATRA_OK) { return _agnostic_def_write_failed_locked(key); }
 
     # The cached record is now wrong; replace it rather than evicting, since the
     # caller is about to render exactly this.
@@ -702,7 +716,7 @@ fn _agnostic_definitions_rollback_locked_a(a, dkey: Str, version, if_match: Str,
     if (agnostic_agent_def_check_a(a, v, 0 - 1, &reject) == 0) { return AGNOSTIC_DEF_UNFIT; }
     # On the global heap, where the definition cache keeps what it is given.
     var d = agnostic_agent_def_decode_a(a, v, 0 - 1, &reject);
-    if (d == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (d == 0) { return AGNOSTIC_DEF_FAILED; }
     var rc = 0;
     if (cur != 0) { rc = _agnostic_definitions_replace_locked_a(a, dkey, d); }
     else { rc = _agnostic_definitions_create_locked_a(a, dkey, d); }
@@ -710,7 +724,8 @@ fn _agnostic_definitions_rollback_locked_a(a, dkey: Str, version, if_match: Str,
     return rc;
 }
 
-# `agnostic_definitions_remove`, only if `if_match` holds (0.1.15): MISSING, PRECONDITION or OK.
+# `agnostic_definitions_remove`, only if `if_match` holds (0.1.15): PRECONDITION, or what the remove
+# answers.
 fn agnostic_definitions_remove_if_a(a, key: Str, if_match: Str): i64 {
     agnostic_store_lock();
     var r = _agnostic_definitions_remove_if_locked_a(a, key, if_match);
@@ -728,7 +743,7 @@ fn _agnostic_definitions_remove_if_locked_a(a, key: Str, if_match: Str): i64 {
     return _agnostic_definitions_remove_locked(key);
 }
 
-# Remove a definition. Returns OK or MISSING.
+# Remove a definition. Returns OK, MISSING, or FAILED when the store answered with an error.
 fn agnostic_definitions_remove(key: Str): i64 {
     agnostic_store_lock();
     var r = _agnostic_definitions_remove_locked(key);
@@ -741,15 +756,15 @@ fn agnostic_definitions_remove(key: Str): i64 {
 fn _agnostic_definitions_remove_locked(key: Str): i64 {
     if (key == 0) { return AGNOSTIC_DEF_MISSING; }
     var db = agnostic_store_db();
-    if (db == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (db == 0) { return AGNOSTIC_DEF_FAILED; }
     if (_agnostic_def_row_exists_locked(key) == 0) { return AGNOSTIC_DEF_MISSING; }
 
     var st = patra_prepare(db, "DELETE FROM agnostic_definitions WHERE dkey = ?");
-    if (st == 0) { return AGNOSTIC_DEF_MISSING; }
+    if (st == 0) { return AGNOSTIC_DEF_FAILED; }
     patra_bind_text(st, 0, str_data(key), str_len(key));
     var rc = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (rc != PATRA_OK) { return AGNOSTIC_DEF_MISSING; }
+    if (rc != PATRA_OK) { return _agnostic_def_write_failed_locked(key); }
 
     agnostic_definitions_init();
     map_delete(_agnostic_def_cache, key);
@@ -774,7 +789,7 @@ fn agnostic_definitions_keys_a(a): i64 {
 
 # The row keys of `scope`'s definitions, in `a`. 0 when `a` is exhausted.
 #
-# Filtered here: patra has one index on the table, and a tenant's keys share a prefix it cannot
+# Filtered here: the table is indexed on its key alone, and a tenant's keys share a prefix it cannot
 # seek to. The whole key list is short, and only this listing reads it.
 fn agnostic_definitions_keys_in_a(a, scope: Str): i64 {
     var all = agnostic_definitions_keys_a(a);

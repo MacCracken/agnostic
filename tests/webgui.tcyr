@@ -10,8 +10,10 @@
 #   3. The pages are public and the API is not: listing is READ, switching is SUPER —
 #      an operator's WRITE is not enough.
 #   4. Only a real change is audited.
+#   5. A switch whose write failed is what the store holds (0.4.7).
 include "src/app.cyr"
 include "tests/support/tmp.cyr"   # scratch paths under $TMPDIR (0.1.15)
+include "tests/support/storefail.cyr"
 
 var _T_WEBDB = _tt_tmp_path("webgui-suite");
 var _T_WEBAUDIT = _tt_tmp_path("webgui-audit");
@@ -303,6 +305,68 @@ fn test_switch_is_durable() {
     assert_eq(agnostic_plugin_enabled(agnostic_plugin_find(str_from("swarm"))), 0,
       "an unrecognised stored value leaves the plugin OFF");
     assert_eq(agnostic_plugin_set_enabled(0, 1), AGNOSTIC_PLUGIN_SET_FAILED, "no plugin, no switch");
+}
+
+# The swarm plugin as a restart finds it. 1 on, 0 off.
+fn _t_swarm_after_restart() {
+    agnostic_webgui_reset();
+    agnostic_store_close();
+    agnostic_store_open(str_from(_T_WEBDB));
+    agnostic_webgui_init();
+    return agnostic_plugin_enabled(agnostic_plugin_find(str_from("swarm")));
+}
+
+# patra changes the row before the sync that may fail. Until 0.4.7 a switch whose sync failed stayed
+# where it was in memory while the file had the new value, so the plugin moved at the next start, and
+# an operator who switched it back first was told it already was.
+fn test_a_switch_whose_write_failed() {
+    test_group("webgui/switch-failed-sync");
+    var on = 0;
+    while (on < 2) {
+        var failed = 0;
+        var landed = 0;
+        var moved = 0;
+        var undone = 0;
+        var rc = AGNOSTIC_PLUGIN_SET_FAILED;
+        var k = 0;
+        while (rc == AGNOSTIC_PLUGIN_SET_FAILED && k < 40) {
+            _t_open();
+            agnostic_webgui_init();
+            var p = agnostic_plugin_find(str_from("swarm"));
+            agnostic_plugin_set_enabled(p, 1);
+            if (on == 1) { agnostic_plugin_set_enabled(p, 0); }
+            _tf_syncs_fail(1, k);
+            rc = agnostic_plugin_set_enabled(p, on);
+            _tf_syncs_fail(0, 0);
+            var now = agnostic_plugin_enabled(p);
+            if (rc == AGNOSTIC_PLUGIN_SET_FAILED) {
+                failed = failed + 1;
+                if (now == on) {
+                    landed = landed + 1;
+                    if (agnostic_plugin_set_enabled(p, 1 - on) == AGNOSTIC_PLUGIN_SET_CHANGED) { undone = undone + 1; }
+                    now = 1 - on;
+                }
+            }
+            if (_t_swarm_after_restart() != now) { moved = moved + 1; }
+            k = k + 1;
+        }
+        assert_eq(rc, AGNOSTIC_PLUGIN_SET_CHANGED, "with every sync passing, the switch is a change");
+        assert_lt(0, failed, "and with one failing it is a failure");
+        assert_lt(0, landed, "⭐ though the store has it, and so does the plugin");
+        assert_eq(undone, landed, "⭐ so switching it back writes");
+        assert_eq(moved, 0, "⭐ and a restart finds every switch where it was left");
+        on = on + 1;
+    }
+
+    # A switch whose row could not be written at all stays where it was.
+    _t_open();
+    agnostic_webgui_init();
+    var q = agnostic_plugin_find(str_from("swarm"));
+    agnostic_store_lock();
+    patra_exec(agnostic_store_db(), "DROP TABLE agnostic_settings");
+    agnostic_store_unlock();
+    assert_eq(agnostic_plugin_set_enabled(q, 1), AGNOSTIC_PLUGIN_SET_FAILED, "a setting with nowhere to go fails");
+    assert_eq(agnostic_plugin_enabled(q), 0, "⭐ and the plugin stays off");
 }
 
 fn test_page_routes() {
@@ -673,6 +737,7 @@ fn main() {
     test_ids();
     test_settings();
     test_switch_is_durable();
+    test_a_switch_whose_write_failed();
     test_page_routes();
     test_plugin_api();
     test_permissions();

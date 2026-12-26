@@ -73,7 +73,8 @@ that brings a traceparent gets a child of it, and the crews nest under agnostic'
     spans. A backend shows agnostic's spans under the `agnostic` service and the `agnosai` scope.
   - The span carries no `server.address`, `server.port` or `user_agent.original`: agnosai's span
     record has no slot for them. They are recommended, not required.
-  - The inbound context is still trusted as it is (ADR 0018).
+  - The inbound context is still trusted as it is (ADR 0018), unless `AGNOSTIC_OTEL_INBOUND` says otherwise
+    since 0.4.7.
 - **Neutral**
   - The id a request gets with no header is minted exactly as before.
 

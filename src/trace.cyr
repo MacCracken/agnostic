@@ -33,6 +33,9 @@ var AGNOSTIC_TRACE_SLOT = thread_local_alloc();
 # is that span's parent. Claimed at load for the same reasons as the slot above.
 var AGNOSTIC_TRACE_PARENT_SLOT = thread_local_alloc();
 
+# The `traceparent` a request brought and did not join, or 0 (0.4.7): agnostic's span links to it.
+var AGNOSTIC_TRACE_LINK_SLOT = thread_local_alloc();
+
 # Length of a W3C traceparent: "00-" + 32 hex + "-" + 16 hex + "-01".
 var AGNOSTIC_TRACE_LEN = 55;
 
@@ -138,10 +141,16 @@ fn agnostic_trace_parent(): i64 {
     return thread_local_get(AGNOSTIC_TRACE_PARENT_SLOT);
 }
 
-# Clear the calling thread's trace id and its parent. Used between requests and by tests.
+# The traceparent the calling thread's request brought and did not join, or 0 (0.4.7).
+fn agnostic_trace_link(): i64 {
+    return thread_local_get(AGNOSTIC_TRACE_LINK_SLOT);
+}
+
+# Clear the calling thread's trace id, its parent and its link. Used between requests and by tests.
 fn agnostic_trace_clear(): i64 {
     thread_local_set(AGNOSTIC_TRACE_SLOT, 0);
     thread_local_set(AGNOSTIC_TRACE_PARENT_SLOT, 0);
+    thread_local_set(AGNOSTIC_TRACE_LINK_SLOT, 0);
     return 0;
 }
 
@@ -162,6 +171,14 @@ fn agnostic_trace_valid_a(a, s): i64 {
     return 1;
 }
 
+# Mark `tp`, an id this module wrote, as sampled, whatever its other flags are.
+fn _agnostic_trace_sample(tp: Str): i64 {
+    var at = str_data(tp) + AGNOSTIC_TRACE_LEN - 1;
+    var c = load8(at);
+    if (c >= 97) { c = c - 87; } else { c = c - 48; }
+    return _agnostic_trace_hex(at, c | 1, 1);
+}
+
 # Establish the trace id for an inbound request and return it.
 #
 # Honours an inbound `traceparent` header so a trace started upstream continues
@@ -173,6 +190,10 @@ fn agnostic_trace_valid_a(a, s): i64 {
 # id, so the crews the request submits and its log lines sit under agnostic's span, and
 # agnostic's span under the caller's. The header is kept as `agnostic_trace_parent()`.
 #
+# That is `honour`, what `AGNOSTIC_OTEL_INBOUND` is unless set (0.4.7, ADR 0018). Under `record` the
+# child is sampled whatever the header says, and under `restart` the request is a trace of its own and
+# the header is `agnostic_trace_link()`. agnosai holds the setting: `agnosai_telemetry_set_inbound`.
+#
 # ⚠ `sandhi_server_find_header_a` returns a NUL-terminated cstring, not a Str.
 # Wrapping with `str_from_a` is not optional: passing the raw pointer where a Str
 # is expected reads the pointer itself as a Str header, and every downstream
@@ -180,6 +201,7 @@ fn agnostic_trace_valid_a(a, s): i64 {
 fn agnostic_trace_begin_a(a, buf, blen): i64 {
     var tp = 0;
     var parent = 0;
+    var link = 0;
     var raw = sandhi_server_find_header_a(a, buf, blen, "traceparent");
     if (raw != 0) {
         var s = str_from_a(a, raw);
@@ -187,8 +209,14 @@ fn agnostic_trace_begin_a(a, buf, blen): i64 {
         # rather than propagated — forwarding garbage corrupts every downstream
         # span too. Until 0.1.14 this checked the length alone.
         if (agnostic_trace_valid_a(a, s) == 1) {
-            parent = s;
-            tp = agnostic_trace_child_a(a, s);
+            var inbound = agnosai_telemetry_inbound();
+            if (inbound == AGNOSAI_INBOUND_RESTART) {
+                link = s;
+            } else {
+                parent = s;
+                tp = agnostic_trace_child_a(a, s);
+                if (tp != 0 && inbound == AGNOSAI_INBOUND_RECORD) { _agnostic_trace_sample(tp); }
+            }
         }
     }
     if (tp == 0) {
@@ -197,5 +225,6 @@ fn agnostic_trace_begin_a(a, buf, blen): i64 {
     }
     agnostic_trace_set(tp);
     thread_local_set(AGNOSTIC_TRACE_PARENT_SLOT, parent);
+    thread_local_set(AGNOSTIC_TRACE_LINK_SLOT, link);
     return tp;
 }
